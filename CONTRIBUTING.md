@@ -5,16 +5,16 @@
 Репозиторий — монорепо из двух платформенных веток Python и Rust-порта:
 
 - `python/installer/` — Linux и macOS;
-- `python/windows-build/` — Windows;
+- `installer/windows/` — Windows-сборка (build.ps1, Inno Setup, иконки);
 - `python/plasmoid/` — виджет KDE Plasma 6;
 - `rust/` — Rust-workspace;
 - `scripts/` — обёртки сборки и проверок;
 - `docs/` — документация;
 - `packaging/` — готовые артефакты, в git не попадают.
 
-## Правила для двух Python-веток
+## Правила для Python-частей (Linux/macOS и Windows)
 
-`python/installer/` и `python/windows-build/` — **разные платформенные ветки**,
+`python/installer/` и `installer/windows/` — **разные платформенные части**,
 а не копии друг друга.
 
 Общие файлы должны совпадать:
@@ -53,7 +53,7 @@ bash scripts/check.sh
 
 - Бинарники (`*.exe`, `*.run`, `*.dmg`), `target/`, `build/`, `dist/`,
   `packaging/*` в git не коммитятся.
-- Версия задаётся в `python/installer/VERSION` и `python/windows-build/VERSION`.
+- Версия задаётся в `python/installer/VERSION`.
 - Изменения фиксируйте в `CHANGELOG.md`.
 - Релизы публикуются через GitHub Releases; `packaging/SHA256SUMS` — контрольные
   суммы артефактов.

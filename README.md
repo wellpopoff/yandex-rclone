@@ -54,7 +54,7 @@ pip install pyqt6 pystray pillow cairosvg pyinstaller
 powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1
 ```
 
-Результат: `python/windows-build/dist/YandexDiskRclone-Setup-<версия>.exe`.
+Результат: `installer/dist/YandexDiskRclone-Setup-<версия>.exe`.
 Нужен Inno Setup 6 (`iscc.exe`) для установщика. Подробнее —
 [`docs/WINDOWS-BUILD.md`](docs/WINDOWS-BUILD.md).
 

@@ -15,6 +15,12 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot   # installer/
 Set-Location $Root
 
+# Python-часть Windows-сборки (bin/, ui/, engine.py) лежит в python/installer,
+# а Windows-специфика (build.ps1, .iss, icons) — здесь, в installer/windows/.
+$PyTree = Join-Path (Split-Path -Parent $Root) "python\installer"
+$PyBin  = Join-Path $PyTree "bin"
+$PyUi   = Join-Path $PyTree "ui"
+
 Write-Host "== 1. Icons =="
 python windows\make_icons.py
 if ($LASTEXITCODE -ne 0) { throw "icon generation failed" }
@@ -28,7 +34,9 @@ function Build-Exe {
         [string[]]$Extra = @()
     )
     $pyArgs = @("-m", "PyInstaller", "--onefile", "--noconfirm", "--clean",
-                "--name", $Name, "--paths", "bin", "--paths", ".",
+                "--name", $Name,
+                "--paths", $PyBin, "--paths", $PyTree,
+                "--paths", (Join-Path $Root "bin"),
                 "--distpath", (Join-Path $Root "dist"),
                 "--workpath", (Join-Path $Root "build"),
                 "--specpath", (Join-Path $Root "build"))
@@ -41,31 +49,31 @@ function Build-Exe {
 
 $PLATFORM = @("--hidden-import", "yandex_rclone_platform")
 
-Build-Exe "yandex-rclone-sync" "bin\yandex-rclone-sync" (@(
+Build-Exe "yandex-rclone-sync" "$PyBin\yandex-rclone-sync" (@(
     "--windowed", "--icon", "$Icons\yd-sync.ico") + $PLATFORM)
 
-Build-Exe "yandex-rclone-tray" "bin\yandex-rclone-tray-win" (@(
+Build-Exe "yandex-rclone-tray" "$PyBin\yandex-rclone-tray-win" (@(
     "--windowed", "--icon", "$Icons\yd-idle.ico",
     "--hidden-import", "tray_settings",
     "--hidden-import", "pystray._win32",
     "--hidden-import", "PIL.Image") + $PLATFORM)
 
-Build-Exe "yandex-rclone-control" "bin\yandex-rclone-control" (@(
+Build-Exe "yandex-rclone-control" "$PyBin\yandex-rclone-control" (@(
     "--icon", "$Icons\yd-idle.ico") + $PLATFORM)
 
-Build-Exe "yandex-rclone-link" "bin\yandex-rclone-link" (@(
+Build-Exe "yandex-rclone-link" "$PyBin\yandex-rclone-link" (@(
     "--windowed", "--icon", "$Icons\yd-idle.ico") + $PLATFORM)
 
-Build-Exe "yandex-rclone-menu" "bin\yandex-rclone-menu" (@(
+Build-Exe "yandex-rclone-menu" "$PyBin\yandex-rclone-menu" (@(
     "--windowed", "--icon", "$Icons\yd-idle.ico") + $PLATFORM)
 
-Build-Exe "yandex-rclone-setup-oauth" "bin\yandex-rclone-setup-oauth" (@(
+Build-Exe "yandex-rclone-setup-oauth" "$PyBin\yandex-rclone-setup-oauth" (@(
     "--icon", "$Icons\yd-idle.ico") + $PLATFORM)
 
-Build-Exe "yandex-rclone-setup-webdav" "bin\yandex-rclone-setup-webdav" (@(
+Build-Exe "yandex-rclone-setup-webdav" "$PyBin\yandex-rclone-setup-webdav" (@(
     "--icon", "$Icons\yd-idle.ico") + $PLATFORM)
 
-Build-Exe "YandexDiskConfigurator" "ui\main.py" (@(
+Build-Exe "YandexDiskConfigurator" "$PyUi\main.py" (@(
     "--windowed", "--icon", "$Icons\yd-idle.ico",
     "--hidden-import", "engine") + $PLATFORM)
 

@@ -11,14 +11,14 @@ Windows-версия с тем же функционалом, что и Linux: �
 > вынесена в `python/installer/bin/yandex_rclone_platform.py` и работает на всех ОС.
 >
 > **Две платформенные ветки.** `python/installer/` — Linux (`engine.sh`, sh-меню) и macOS
-> (`engine.py`, `build-mac.sh`); `python/windows-build/` — Windows (`engine.py`,
-> win-диалоги, `--engine-stage`, Python-меню). Общие файлы (`bin/yandex-rclone-sync`,
+> (`engine.py`, `build-mac.sh`); `installer/windows/` — Windows (`build.ps1`,
+> Inno Setup, иконки). Общие файлы (`bin/yandex-rclone-sync`,
 > `bin/yandex-rclone-control`, `bin/yandex_rclone_platform.py`) должны совпадать
-> в обеих ветках. Windows-сборка запускается из `python/windows-build/`.
+> в обеих ветках. Windows-сборка запускается из `installer/windows/`.
 
 ## 1. Состав (Windows)
 
-Пути ниже — относительно корня Windows-ветки `python/windows-build/`.
+Пути ниже — относительно корня Windows-ветки `installer/windows/`.
 
 Общий Python-код (переносим, используется и на Linux):
 
@@ -68,7 +68,7 @@ Linux-трей (`bin/yandex-rclone-tray`, GTK/SNI/AppIndicator) сохранён
 - Python 3.10+ (python.org);
 - `pip install pyqt6 pystray pillow cairosvg pyinstaller`;
 - Inno Setup 6 (`iscc.exe` в PATH) — для `.exe`-установщика;
-- интернет (для скачивания `rclone.exe`, либо положить его в `python/windows-build/dist/` заранее).
+- интернет (для скачивания `rclone.exe`, либо положить его в `installer/dist/` заранее).
 
 Сборка из корня репозитория:
 
@@ -78,7 +78,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1
 powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1 -SkipInno
 
 :: напрямую из Windows-ветки:
-powershell -ExecutionPolicy Bypass -File python\windows-build\windows\build.ps1
+powershell -ExecutionPolicy Bypass -File installer\windows\build.ps1
 
 :: Rust-сборка (самодостаточный установщик, без Python):
 powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1 -Rust
@@ -94,7 +94,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1 -Rust -SkipIn
 powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1 -Rust
 ```
 
-Rust-сборка кладёт в `python/windows-build/dist/` бинари (`yandex-rclone-*.exe`),
+Rust-сборка кладёт в `installer/dist/` бинари (`yandex-rclone-*.exe`),
 `YandexDiskConfigurator.exe`, `yandex-rclone-installer.exe` и `rclone.exe`;
 Inno Setup собирает из них тот же установщик. Движок установщика
 (`yandex-rclone-installer.exe`) выполняет `check/folders/install/uninstall`,
@@ -119,7 +119,7 @@ Rust-бинари собираются со **статическим CRT** (`-C 
 
 ## 5. Установщик (Inno Setup)
 
-`python/windows-build/windows/YandexDiskRclone.iss` — per-user установка без прав администратора:
+`installer/windows/YandexDiskRclone.iss` — per-user установка без прав администратора:
 
 - файлы → `%LOCALAPPDATA%\Programs\yandex-rclone\`;
 - ярлыки: «Яндекс.Диск», «Яндекс.Диск — настройки», удаление;

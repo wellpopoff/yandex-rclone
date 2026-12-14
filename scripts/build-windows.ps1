@@ -4,14 +4,13 @@
 #   powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1 -SkipInno
 #   powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1 -Rust
 #
-# Без -Rust собирается Python-версия из python\windows-build (PyInstaller + Inno).
-# С -Rust — Rust-бинари через rust\packaging\build-windows.ps1 (движок установщика
-# для Windows ещё не завершён, поэтому это заготовка).
+# Без -Rust собирается Python-версия из installer\windows (PyInstaller + Inno).
+# С -Rust — Rust-бинари через rust\packaging\build-windows.ps1.
 #
 # Дерево разделено на ветки:
-#   * python\installer\     — Linux (engine.sh) и macOS (engine.py, build-mac.sh);
-#   * python\windows-build\ — Windows (engine.py, win-диалоги, --engine-stage);
-#   * rust\                 — Rust-порт.
+#   * python\installer\   — Linux (engine.sh) и macOS (engine.py, build-mac.sh);
+#   * installer\windows\  — Windows (build.ps1, Inno Setup, иконки);
+#   * rust\               — Rust-порт.
 
 param(
     [switch]$SkipInno,
@@ -26,7 +25,7 @@ if ($Rust) {
     exit $LASTEXITCODE
 }
 
-$WindowsTree = Join-Path $Project "python\windows-build\windows\build.ps1"
+$WindowsTree = Join-Path $Project "installer\windows\build.ps1"
 if (-not (Test-Path -LiteralPath $WindowsTree)) {
     throw "Не найдено дерево Windows-сборки: $WindowsTree"
 }

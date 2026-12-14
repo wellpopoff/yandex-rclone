@@ -1,7 +1,7 @@
 ﻿# build-windows.ps1 - Rust-based Windows installer build for yandex-rclone.
 #
-# Produces python\installer\dist\*.exe and, unless -SkipInno, the Inno Setup .exe.
-# This is the Rust counterpart of python\windows-build\windows\build.ps1 (Python/PyInstaller).
+# Produces installer\dist\*.exe and, unless -SkipInno, the Inno Setup .exe.
+# This is the Rust counterpart of installer\windows\build.ps1 (Python/PyInstaller).
 #
 # Run from PowerShell:
 #   powershell -ExecutionPolicy Bypass -File rust\packaging\build-windows.ps1
@@ -15,7 +15,7 @@ param(
 $ErrorActionPreference = "Stop"
 
 $Project = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)   # rust/packaging -> project
-$Windows = Join-Path $Project "python\windows-build"
+$Windows = Join-Path $Project "installer"
 $Dist = Join-Path $Windows "dist"
 $Manifest = Join-Path $Project "rust\Cargo.toml"
 

@@ -81,7 +81,7 @@ powershell -File scripts\build-windows.ps1 -Rust   # Windows (заготовка
 раскладка payload). Каталог сборки: `$CARGO_TARGET_DIR` или кэш платформы.
 
 Windows: `scripts/build-windows.ps1` без `-Rust` собирает Python-версию из
-`python/windows-build/`, с `-Rust` — вызывает `rust/packaging/build-windows.ps1`:
+`installer/windows/`, с `-Rust` — вызывает `rust/packaging/build-windows.ps1`:
 Rust-бинари + Inno Setup, затем `YandexDiskConfigurator.exe` ставит файлы,
 реестр и запускает sync/трей.
 

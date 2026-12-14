@@ -142,11 +142,12 @@ python/
     ui/                 Qt-мастер (PyQt6)
     share/, templates/  иконки, .desktop, служба, сервисное меню Dolphin
     macapp/, tools/     macOS .app и служебные скрипты
-    windows/            Windows-сборка (PyInstaller + Inno) — для Windows-ветки
     build-installer.sh  сборка Linux .run
     build-mac.sh        сборка macOS-пакета
-  windows-build/        Windows-ветка
   plasmoid/             виджет Plasma 6
+installer/
+  windows/              Windows-сборка (build.ps1, Inno Setup, иконки)
+  bin/                  трей-хелперы (tray_settings.py, yandex-rclone-tray)
 rust/                   Rust-workspace (core, sync, control, link, ...)
 scripts/                build/check-обёртки
 docs/                   документация

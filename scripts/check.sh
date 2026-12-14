@@ -35,7 +35,7 @@ PY
 echo "== windows snapshot guard =="
 if grep -l -E "engine-stage|_BIN_DIR" "$ROOT"/python/installer/ui/*.py 2>/dev/null | grep -q .; then
     echo "! В python/installer/ui найдены Windows-маркеры (--engine-stage/_BIN_DIR)." >&2
-    echo "  windows-build/ui — отдельная ветка; не копируйте её в installer/ui." >&2
+    echo "  Windows-маркеры не должны попадать в python/installer/ui." >&2
     exit 1
 fi
 echo "windows guard: OK"

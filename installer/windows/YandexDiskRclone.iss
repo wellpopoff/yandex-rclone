@@ -5,7 +5,7 @@
 ; выполняются мастером YandexDiskConfigurator.exe после копирования файлов.
 
 #define MyAppName "Яндекс.Диск (rclone)"
-#define MyAppVersion "2.0.1"
+#define MyAppVersion "2.0.8"
 #define MyAppPublisher "yandex-rclone"
 #define MyAppTrayExe "yandex-rclone-tray.exe"
 #define MyConfigurator "YandexDiskConfigurator.exe"
@@ -44,10 +44,10 @@ Source: "..\dist\yandex-rclone-menu.exe"; DestDir: "{app}"
 Source: "..\dist\yandex-rclone-setup-oauth.exe"; DestDir: "{app}"
 Source: "..\dist\yandex-rclone-setup-webdav.exe"; DestDir: "{app}"
 Source: "..\dist\YandexDiskConfigurator.exe"; DestDir: "{app}"
-Source: "..\VERSION"; DestDir: "{app}"
+Source: "..\..\python\installer\VERSION"; DestDir: "{app}"
 Source: "..\windows\icons\*.png"; DestDir: "{app}\icons"
 Source: "..\windows\icons\*.ico"; DestDir: "{app}\icons"
-Source: "..\share\icons\*.svg"; DestDir: "{app}\share\icons"
+Source: "..\..\python\installer\share\icons\*.svg"; DestDir: "{app}\share\icons"
 Source: "..\windows\icons\*.png"; DestDir: "{app}\share\icons"
 
 [Icons]

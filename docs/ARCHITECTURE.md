@@ -62,14 +62,15 @@ config.json ──> sync (цикл) ──> rclone bisync ──> Яндекс.�
 ```
 python/
   installer/        Linux (engine.sh) + macOS (engine.py)
-  windows-build/    Windows (engine.py, win-диалоги, --engine-stage)
+installer/
+  windows/          Windows (build.ps1, Inno Setup, иконки)
 ```
 
 Платформенный слой вынесен в `bin/yandex_rclone_platform.py`: блокировки,
 служба, уведомления, буфер, пути, запуск компонентов, диалоги, контекстное меню.
 Ядро (`sync`/`control`/`link`) не содержит ветвлений по ОС.
 
-`python/installer/` и `python/windows-build/` — не копии: часть файлов общая
+`python/installer/` и `installer/windows/` — не копии: часть файлов общая
 (`sync`, `control`, `platform`), часть платформенная (`engine.py`, `ui/*`,
 `menu`, `setup-*`). Правила синхронизации — в
 [`../CONTRIBUTING.md`](../CONTRIBUTING.md).
@@ -92,7 +93,7 @@ python/installer/build-installer.sh  -> packaging/yandex-rclone-install-*.run
 python/installer/build-mac.sh        -> packaging/build-mac/ (Python)
 rust/packaging/build-linux-run.sh    -> packaging/rust/yandex-rclone-install-rust-*.run
 rust/packaging/build-mac.sh          -> packaging/rust/build-mac-rust/
-scripts/build-windows.ps1            -> python/windows-build/dist/Setup-*.exe
+scripts/build-windows.ps1            -> installer/dist/Setup-*.exe
 ```
 
 `manifest.json` фиксирует SHA256 файлов payload Linux-установщика; `packaging/`
