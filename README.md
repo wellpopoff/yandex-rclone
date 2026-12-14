@@ -11,7 +11,8 @@ KDE, мастер установки, публичные ссылки и пун�
 
 - двусторонняя синхронизация выбранных папок (`rclone bisync`);
 - дерево папок облака с трёхсостоятельными чекбоксами, ленивой загрузкой и поиском;
-- трей: Windows (`pystray`), Linux (SNI/AppIndicator), виджет KDE Plasma 6;
+- трей: Linux (SNI/AppIndicator), Windows (`pystray` / Win32 `Shell_NotifyIcon`),
+  macOS menu bar; виджет KDE Plasma 6;
 - быстрый статус (`control status --brief`), журнал, пауза/возобновление;
 - защита от массовых удалений (`maxDelete`, `maxDeleteSize`);
 - порог «пропущенных» файлов (`skipAfterFailures`), обход недопустимых имён NTFS;
@@ -27,7 +28,8 @@ python/
   installer/        Linux (engine.sh) + macOS (engine.py): Qt-мастер и сборка
   plasmoid/         виджет KDE Plasma 6
 installer/
-  windows/          Windows-ветка: Inno Setup, win-диалоги (build.ps1)
+  windows/          Windows-сборка: Inno Setup, иконки (build.ps1)
+  bin/              трей-хелперы (tray_settings.py, yandex-rclone-tray)
 rust/               Rust-workspace: core, sync, control, link, setup, tray,
                     installer, installer-gui
 scripts/            обёртки сборки и проверок

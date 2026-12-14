@@ -60,8 +60,8 @@ XDG_STATE_HOME=/tmp/yandex-rust-state \
 
 ```sh
 bash rust/packaging/build-linux-run.sh   # → packaging/rust/yandex-rclone-install-rust-<версия>.run
-sh packaging/rust/yandex-rclone-install-rust-2.0.1.run         # GUI (egui)
-sh packaging/rust/yandex-rclone-install-rust-2.0.1.run --cli --stage check --json
+sh packaging/rust/yandex-rclone-install-rust-<версия>.run         # GUI (egui)
+sh packaging/rust/yandex-rclone-install-rust-<версия>.run --cli --stage check --json
 ```
 
 Payload: Rust-бинари, `templates/`, `plasmoid/`, иконки, `VERSION`. Плазмоид
@@ -99,7 +99,7 @@ rust/
     ├── installer-gui/  # yandex-rclone-installer-gui (egui)
     ├── link/           # yandex-rclone-link
     ├── setup/          # setup-oauth + setup-webdav
-    └── tray/           # yandex-rclone-tray (SNI, Linux)
+    └── tray/           # yandex-rclone-tray (SNI / Shell_NotifyIcon / menu bar)
 ```
 
 Данные установщика для Rust-сборок берутся из `python/installer/` и
@@ -116,8 +116,9 @@ rust/
 
 - На Linux для таймаутов листинга используется `timeout`; на macOS обёртки нет,
   но bisync защищён watchdog-потоком (`maxRunMinutes`/`stallMinutes`).
-- `service/notify/clipboard/open/paste` в `core` поддерживают Linux и macOS
-  (systemctl/launchctl, osascript, pbcopy/pbpaste, open); Windows — позже.
+- `service/notify/clipboard/open/paste` в `core` поддерживают Linux, macOS и
+  Windows (systemctl/launchctl/реестр Run, notify-send/osascript/WinForms,
+  pbcopy/pbpaste/Set-Clipboard, open/start).
 - На macOS пути совпадают с Python-версией:
   `~/Library/Application Support/yandex-rclone` (config/state/bin),
   `~/.config/rclone/rclone.conf`.

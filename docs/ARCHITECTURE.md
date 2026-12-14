@@ -8,7 +8,7 @@
 | `yandex-rclone-control` | CLI/JSON для трея, плазмоида и настроек |
 | `yandex-rclone-link`, `-menu` | публичные ссылки из контекстного меню |
 | `yandex-rclone-setup-oauth`, `-webdav` | подключение аккаунта |
-| `yandex-rclone-tray` | индикатор: Linux SNI/AppIndicator, Windows `pystray` |
+| `yandex-rclone-tray` | индикатор: Linux SNI/AppIndicator, Windows (pystray / Win32 `Shell_NotifyIcon`), macOS menu bar |
 | `plasmoid` `org.yandex.rclone` | виджет KDE Plasma 6 |
 | установщик | Qt-мастер + движок этапов (`engine.sh`/`engine.py`) |
 
@@ -57,7 +57,7 @@ config.json ──> sync (цикл) ──> rclone bisync ──> Яндекс.�
 - однократный авто-resync с маркером `.auto-resync-failed`;
 - проверка `requireMount`, очистка stale-блокировок, файловый lock.
 
-## Платформенные ветки
+## Платформенные каталоги
 
 ```
 python/
@@ -70,9 +70,9 @@ installer/
 служба, уведомления, буфер, пути, запуск компонентов, диалоги, контекстное меню.
 Ядро (`sync`/`control`/`link`) не содержит ветвлений по ОС.
 
-`python/installer/` и `installer/windows/` — не копии: часть файлов общая
-(`sync`, `control`, `platform`), часть платформенная (`engine.py`, `ui/*`,
-`menu`, `setup-*`). Правила синхронизации — в
+Общий Python-код — в `python/installer/` (`sync`, `control`, `platform`,
+`engine.py`, `ui/*`, `menu`, `setup-*`); Windows-специфичная сборка —
+в `installer/windows/` (`build.ps1`, `.iss`, иконки). Правила — в
 [`../CONTRIBUTING.md`](../CONTRIBUTING.md).
 
 ## Rust-порт

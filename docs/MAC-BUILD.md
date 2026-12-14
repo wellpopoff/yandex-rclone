@@ -6,7 +6,7 @@
 
 Инструкция для сборки macOS-версии с тем же функционалом, что и Linux:
 двусторонняя синхронизация `rclone bisync`, индикатор в menu bar,
-выбор папок деревом (трёхзначные чекбоксы, ленивая загрузка, поиск),
+выбор папок деревом (трёхсостоячные чекбоксы, ленивая загрузка, поиск),
 быстрый `status --brief`, порог «пропущенных», `deleteEmptyFolders`, watchdog,
 публичные ссылки и пункт в меню Finder.
 
@@ -97,7 +97,7 @@ pip install pyqt6 rumps py2app
 # .app мастера
 python setup.py py2app
 # .app трея (menu bar)
-python setup.py py2app
+python setup-tray.py py2app
 ```
 
 Скрипты `sync/control/link/menu/setup-*` оставить `.py` (запуск `python3`).
@@ -126,7 +126,7 @@ python setup.py py2app
 ## 7. Проверка паритета
 
 - [ ] `control status` и `control status --brief` отдают те же поля.
-- [ ] Дерево папок: трёхзначные чекбоксы, ленивые подпапки, поиск.
+- [ ] Дерево папок: трёхсостоячные чекбоксы, ленивые подпапки, поиск.
 - [ ] `maxDelete` — целое число файлов; `--no-update-dir-modtime` включён.
 - [ ] `skipAfterFailures` работает (защита NTFS-имён на macOS не активируется).
 - [ ] `deleteEmptyFolders`, watchdog (`maxRunMinutes`/`stallMinutes`).

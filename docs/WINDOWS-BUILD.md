@@ -1,7 +1,7 @@
 # Сборка Windows-версии Яндекс.Диск (rclone)
 
 Windows-версия с тем же функционалом, что и Linux: двусторонняя синхронизация
-`rclone bisync`, индикатор в системном трее, выбор папок деревом (трёхзначные
+`rclone bisync`, индикатор в системном трее, выбор папок деревом (трёхсостоячные
 чекбоксы, ленивая загрузка, поиск), быстрый `status --brief`, порог «пропущенных»,
 защита от недопустимых имён NTFS, `deleteEmptyFolders`, watchdog, публичные ссылки
 и пункт в контекстном меню проводника.
@@ -9,36 +9,28 @@ Windows-версия с тем же функционалом, что и Linux: �
 > **Статус:** порт реализован. Ниже — актуальное устройство и инструкция сборки.
 > Платформенная логика (`fcntl/msvcrt`, служба, уведомления, буфер обмена, пути)
 > вынесена в `python/installer/bin/yandex_rclone_platform.py` и работает на всех ОС.
->
-> **Две платформенные ветки.** `python/installer/` — Linux (`engine.sh`, sh-меню) и macOS
-> (`engine.py`, `build-mac.sh`); `installer/windows/` — Windows (`build.ps1`,
-> Inno Setup, иконки). Общие файлы (`bin/yandex-rclone-sync`,
-> `bin/yandex-rclone-control`, `bin/yandex_rclone_platform.py`) должны совпадать
-> в обеих ветках. Windows-сборка запускается из `installer/windows/`.
 
 ## 1. Состав (Windows)
 
-Пути ниже — относительно корня Windows-ветки `installer/windows/`.
+Общий Python-код — в `python/installer/` (используется и на Linux/macOS):
 
-Общий Python-код (переносим, используется и на Linux):
-
-- `bin/yandex-rclone-sync` — демон синхронизации;
-- `bin/yandex-rclone-control` — управление (статус, set-folder, resync, ссылки);
-- `bin/yandex-rclone-link`, `bin/yandex-rclone-menu` — публичные ссылки;
-- `bin/yandex-rclone-setup-oauth`, `bin/yandex-rclone-setup-webdav` — подключение;
-- `bin/yandex_rclone_platform.py` — платформенные обёртки (см. §2).
+- `python/installer/bin/yandex-rclone-sync` — демон синхронизации;
+- `python/installer/bin/yandex-rclone-control` — управление (статус, set-folder, resync, ссылки);
+- `python/installer/bin/yandex-rclone-link`, `-menu` — публичные ссылки;
+- `python/installer/bin/yandex-rclone-setup-oauth`, `-webdav` — подключение;
+- `python/installer/bin/yandex_rclone_platform.py` — платформенные обёртки (см. §2).
 
 Windows-специфичное:
 
-- `bin/yandex-rclone-tray-win` — трей на `pystray` (собирается как `yandex-rclone-tray.exe`);
-  настройки трея — `bin/tray_settings.py` (PyQt6);
-- `engine.py` — движок установщика Python-версии (порт `engine.sh`);
+- `python/installer/bin/yandex-rclone-tray-win` — трей на `pystray` (собирается как
+  `yandex-rclone-tray.exe`); настройки трея — `installer/bin/tray_settings.py` (PyQt6);
+- `python/installer/engine.py` — движок установщика Python-версии (порт `engine.sh`);
   Rust-версия использует `yandex-rclone-installer.exe`;
-- `windows/build.ps1` — сборка PyInstaller + Inno Setup;
-- `windows/make_icons.py` — генерация `.png`/`.ico` из `.svg`;
-- `windows/YandexDiskRclone.iss` — установщик Inno Setup.
+- `installer/windows/build.ps1` — сборка PyInstaller + Inno Setup;
+- `installer/windows/make_icons.py` — генерация `.png`/`.ico` из `.svg`;
+- `installer/windows/YandexDiskRclone.iss` — установщик Inno Setup.
 
-Linux-трей (`bin/yandex-rclone-tray`, GTK/SNI/AppIndicator) сохранён без изменений.
+Linux-трей (`installer/bin/yandex-rclone-tray`, GTK/SNI/AppIndicator) сохранён без изменений.
 
 ## 2. Платформенный слой `yandex_rclone_platform.py`
 
@@ -134,7 +126,7 @@ Rust-бинари собираются со **статическим CRT** (`-C 
 ## 6. Проверка паритета
 
 - [ ] `control status` и `control status --brief` отдают те же поля.
-- [ ] Дерево папок: трёхзначные чекбоксы, ленивые подпапки, поиск.
+- [ ] Дерево папок: трёхсостоячные чекбоксы, ленивые подпапки, поиск.
 - [ ] `maxDelete` — целое число файлов; `--no-update-dir-modtime` включён (уже в `run_bisync`).
 - [ ] `skipAfterFailures` + `permanent` (имена NTFS `<>:"/\|?*`) работают.
 - [ ] `deleteEmptyFolders`, watchdog (`maxRunMinutes`/`stallMinutes`).

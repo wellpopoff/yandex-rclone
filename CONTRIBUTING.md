@@ -2,33 +2,29 @@
 
 ## Структура
 
-Репозиторий — монорепо из двух платформенных веток Python и Rust-порта:
+Репозиторий — монорепо: Python-части (Linux, macOS, Windows) и Rust-порт:
 
 - `python/installer/` — Linux и macOS;
 - `installer/windows/` — Windows-сборка (build.ps1, Inno Setup, иконки);
+- `installer/bin/` — трей-хелперы (tray_settings.py, yandex-rclone-tray);
 - `python/plasmoid/` — виджет KDE Plasma 6;
 - `rust/` — Rust-workspace;
 - `scripts/` — обёртки сборки и проверок;
 - `docs/` — документация;
 - `packaging/` — готовые артефакты, в git не попадают.
 
-## Правила для Python-частей (Linux/macOS и Windows)
+## Правила для Python-частей
 
-`python/installer/` и `installer/windows/` — **разные платформенные части**,
-а не копии друг друга.
+Общий Python-код (демон, `control`, `link`, `menu`, `setup-*`, `platform`,
+Qt-мастер `ui/`, `engine.py`, `share/`, `templates/`, `doc/`) лежит в
+`python/installer/` и используется всеми ОС.
 
-Общие файлы должны совпадать:
+Windows-специфичная сборка — в `installer/windows/` (`build.ps1`,
+`YandexDiskRclone.iss`, `icons/`, `make_icons.py`); трей-хелперы — в
+`installer/bin/` (`tray_settings.py`, `yandex-rclone-tray`).
 
-- `bin/yandex-rclone-sync`;
-- `bin/yandex-rclone-control`;
-- `bin/yandex_rclone_platform.py`;
-- `bin/yandex-rclone-link`, `bin/yandex-rclone-tray-win`, `bin/tray_settings.py`;
-- `share/`, `templates/`, `doc/`.
-
-Платформенные файлы не сливать: `engine.py`, `ui/main.py`, `ui/engine_client.py`,
-`ui/pages.py`, `setup-oauth`, `setup-webdav`, `bin/yandex-rclone-menu`.
-
-При изменении общего файла перенесите его во вторую ветку и проверьте обе сборки.
+Не держите копии общих файлов в `installer/windows/`: источник истины один —
+`python/installer/`. При изменении общего файла проверьте Linux- и Windows-сборку.
 
 ## Проверки перед PR
 
