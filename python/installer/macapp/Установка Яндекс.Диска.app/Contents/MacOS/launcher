@@ -1,0 +1,84 @@
+#!/bin/sh
+# Графический запуск установщика Яндекс.Диска (macOS).
+#
+# Создаёт приватное окружение в ~/Library/Application Support/yandex-rclone/venv,
+# сам ставит PyQt6 и rumps, затем запускает Qt-мастер. Терминал не открывается:
+# все сообщения — через диалоги/уведомления osascript.
+set -u
+
+OSA=/usr/bin/osascript
+TITLE="Установка Яндекс.Диска"
+
+al_escape() {
+    printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+show_error() {
+    msg=$(al_escape "$1")
+    "$OSA" -e "display dialog \"$msg\" with title \"$TITLE\" buttons {\"OK\"} default button \"OK\" with icon stop" >/dev/null 2>&1
+}
+
+notify() {
+    msg=$(al_escape "$1")
+    "$OSA" -e "display notification \"$msg\" with title \"$TITLE\"" >/dev/null 2>&1
+}
+
+start_progress() {
+    msg=$(al_escape "$1")
+    "$OSA" -e "display dialog \"$msg\" with title \"$TITLE\" buttons {\"Скрыть\"} default button \"Скрыть\" giving up after 1800" >/dev/null 2>&1 &
+}
+
+CONTENTS="$(cd "$(dirname "$0")/.." && pwd)"
+PAYLOAD="$CONTENTS/Resources/payload"
+if [ ! -f "$PAYLOAD/ui/main.py" ]; then
+    PAYLOAD="$(cd "$CONTENTS/../../.." && pwd)/payload"
+fi
+if [ ! -f "$PAYLOAD/ui/main.py" ]; then
+    show_error "Файлы установщика не найдены. Запускайте «Установка Яндекс.Диска.app» из смонтированного DMG."
+    exit 1
+fi
+
+BASE="$HOME/Library/Application Support/yandex-rclone"
+VENV="$BASE/venv"
+PY="$VENV/bin/python3"
+LOG="$BASE/install.log"
+
+need_deps() {
+    [ -x "$PY" ] || return 0
+    "$PY" -c "import PyQt6, rumps" >/dev/null 2>&1 && return 1
+    return 0
+}
+
+if need_deps; then
+    SYS_PY=""
+    for c in /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3 "$(command -v python3 2>/dev/null || true)"; do
+        if [ -n "$c" ] && [ -x "$c" ]; then SYS_PY="$c"; break; fi
+    done
+    if [ -z "$SYS_PY" ]; then
+        show_error "Не найден python3. Установите Python 3.10+ с python.org или через Homebrew (brew install python)."
+        exit 1
+    fi
+    mkdir -p "$BASE"
+    : > "$LOG"
+    if [ ! -x "$PY" ]; then
+        notify "Создание окружения Python…"
+        "$SYS_PY" -m venv "$VENV" >>"$LOG" 2>&1
+        if [ $? -ne 0 ] || [ ! -x "$PY" ]; then
+            show_error "Не удалось создать окружение Python. Подробности: $LOG"
+            exit 1
+        fi
+    fi
+    start_progress "Установка компонентов (PyQt6, rumps). Это может занять несколько минут…"
+    PID=$!
+    "$PY" -m pip install --upgrade pip >>"$LOG" 2>&1
+    "$PY" -m pip install --upgrade pyqt6 rumps >>"$LOG" 2>&1
+    RC=$?
+    kill "$PID" >/dev/null 2>&1
+    if [ "$RC" -ne 0 ] || ! "$PY" -c "import PyQt6, rumps" >/dev/null 2>&1; then
+        show_error "Не удалось установить зависимости. Проверьте подключение к интернету и журнал: $LOG"
+        exit 1
+    fi
+fi
+
+notify "Запуск мастера установки…"
+exec "$PY" "$PAYLOAD/ui/main.py" --payload "$PAYLOAD" --prefix "$HOME" "$@"

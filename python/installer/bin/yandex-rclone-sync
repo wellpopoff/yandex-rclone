@@ -1,0 +1,1088 @@
+#!/usr/bin/env python3
+"""yandex-rclone-sync — демон выборочной двусторонней синхронизации Яндекс.Диска.
+
+Для каждой папки из config.json запускается `rclone bisync`, результат и прогресс
+складываются в status.json, который читает индикатор в трее.
+
+Управление — файлами-флагами в каталоге состояния:
+  flags/pause      — пауза между проходами
+  flags/now        — проснуться и синхронизировать немедленно
+  flags/resync     — JSON: "all" или список папок для полной пересинхронизации
+
+Ручной запуск:
+  yandex-rclone-sync --once            один проход и выход
+  yandex-rclone-sync --once --dry-run  пробный проход без изменений
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime
+from pathlib import Path, PurePosixPath
+
+import yandex_rclone_platform as platform
+
+HOME = Path.home()
+CONFIG_PATH = platform.config_dir() / "config.json"
+STATE_DIR = platform.state_dir()
+STATUS_PATH = STATE_DIR / "status.json"
+LOG_PATH = STATE_DIR / "logs" / "sync.log"
+FLAGS_DIR = STATE_DIR / "flags"
+BISYNC_DIR = STATE_DIR / "bisync"
+FIRST_RUN_DIR = STATE_DIR / "first-run"
+SKIP_PATH = STATE_DIR / "skip.json"
+CLOUD_CACHE = STATE_DIR / "cloud-folders.json"
+LOCK_PATH = STATE_DIR / ".lock"
+
+RCLONE = platform.find_rclone()
+LOG_MAX_BYTES = 5 * 1024 * 1024
+
+ARTIFACT_EXCLUDES = [
+    "**/node_modules/**",
+    "**/.deps/**",
+    "**/.deps-macos/**",
+    "**/__pycache__/**",
+    "**/*.pyc",
+    "**/.venv*/**",
+    "**/venv/**",
+    "**/tmp-tcc/**",
+    "**/dist/**",
+    "**/build/**",
+    "**/_toolchain/**",
+    "**/.pnpm-store/**",
+    "**/target/**",
+]
+
+DEFAULTS = {
+    "remote": "yandex",
+    "remoteRoot": "",
+    "localRoot": str(HOME / "YandexDisk"),
+    "requireMount": "",
+    "folders": [],
+    "intervalSeconds": 600,
+    "bwlimit": "",
+    "conflictResolve": "newer",
+    "conflictLoser": "delete",
+    "conflictSuffix": "conflict",
+    "maxDelete": 100,
+    "maxDeleteSize": "1G",
+    "maxLock": "2m",
+    "transfers": 8,
+    "checkers": 16,
+    "tpslimit": 4,
+    "modifyWindow": "2s",
+    "trackRenames": True,
+    "createEmptyDirs": True,
+    "deleteEmptyFolders": True,
+    "skipAfterFailures": 3,
+    "maxRunMinutes": 15,
+    "stallMinutes": 5,
+    "excludes": ["~$*", ".~lock.*", "*.tmp", ".goutputstream-*", ".DS_Store", "desktop.ini"]
+                + ARTIFACT_EXCLUDES,
+    "notify": {"done": True, "errors": True, "conflicts": True},
+}
+
+STOP = False
+CURRENT_PROC = None
+CYCLE_CONFLICTS = []
+
+
+def now_iso():
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def log(message):
+    try:
+        LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        if LOG_PATH.exists() and LOG_PATH.stat().st_size > LOG_MAX_BYTES:
+            backup = LOG_PATH.with_suffix(".log.1")
+            try:
+                backup.unlink()
+            except FileNotFoundError:
+                pass
+            LOG_PATH.rename(backup)
+        with LOG_PATH.open("a", encoding="utf-8") as fh:
+            fh.write(f"{datetime.now().astimezone().strftime('%Y-%m-%d %H:%M:%S')} {message}\n")
+    except OSError:
+        pass
+
+
+def read_json(path, default):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path, data):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
+def load_skip():
+    data = read_json(SKIP_PATH, {})
+    return data if isinstance(data, dict) else {}
+
+
+def save_skip(data):
+    write_json(SKIP_PATH, data)
+
+
+def skipped_paths(folder, threshold=3):
+    """Файлы, которые действительно исключаем из прохода.
+
+    permanent — недопустимое имя на локальной ФС (исключаем сразу).
+    Остальные — только после threshold неудач (skipAfterFailures).
+    """
+    entries = load_skip().get(folder) or []
+    if not isinstance(entries, list):
+        return []
+    result = []
+    for entry in entries:
+        if not isinstance(entry, dict) or not entry.get("path"):
+            continue
+        if entry.get("permanent") or int(entry.get("count") or 0) >= threshold:
+            result.append(str(entry["path"]))
+    return result
+
+
+def skipped_summary():
+    threshold = 3
+    try:
+        threshold = max(1, int(load_config().get("skipAfterFailures") or 3))
+    except Exception:  # noqa: BLE001
+        pass
+    out = []
+    for folder, entries in load_skip().items():
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict) or not entry.get("path"):
+                continue
+            if not entry.get("permanent") and int(entry.get("count") or 0) < threshold:
+                continue
+            out.append({
+                "folder": folder,
+                "path": str(entry["path"]),
+                "count": int(entry.get("count") or 0),
+                "lastError": entry.get("lastError"),
+                "lastSeen": entry.get("lastSeen"),
+            })
+    return out
+
+
+def record_failures(folder, paths, error_text, threshold=3):
+    """Считает неудачные попытки скачать конкретные файлы.
+
+    После threshold неудач файл попадает в исключения папки, чтобы один битый
+    объект в облаке не блокировал весь проход (bisync на любой ошибке копирования
+    требует --resync и не завершается).
+    """
+    data = load_skip()
+    entries = data.get(folder)
+    if not isinstance(entries, list):
+        entries = []
+        data[folder] = entries
+    index = {str(e.get("path")): e for e in entries if isinstance(e, dict) and e.get("path")}
+    for path in paths:
+        entry = index.get(path)
+        if entry is None:
+            entry = {"path": path, "count": 0}
+            entries.append(entry)
+            index[path] = entry
+        entry["count"] = int(entry.get("count") or 0) + 1
+        entry["lastError"] = (error_text or "")[:300]
+        entry["lastSeen"] = now_iso()
+    save_skip(data)
+    return [e for e in entries if int(e.get("count") or 0) >= threshold]
+
+
+NTFS_INVALID = set('<>:"/\\|?*')
+
+
+def local_fs_type(path):
+    """Тип ФС (платформенная обёртка; на Windows всегда ntfs)."""
+    return platform.local_fs_type(path)
+
+
+def invalid_component(relative):
+    """Первый компонент пути, который нельзя создать на NTFS.
+
+    Возвращает (индекс, причина) или (None, "").
+    """
+    for index, part in enumerate(PurePosixPath(relative).parts):
+        bad = next((ch for ch in part if ch in NTFS_INVALID or ord(ch) < 32), "")
+        if bad:
+            return index, f"символ «{bad}» недопустим на NTFS"
+        if part.endswith(" ") or part.endswith("."):
+            return index, "имя не может заканчиваться пробелом или точкой на NTFS"
+    return None, ""
+
+
+def escape_filter(pattern):
+    """Экранирует спецсимволы glob, чтобы --exclude совпал с именем буквально."""
+    return "".join(("\\" + ch) if ch in "*?[]\\" else ch for ch in pattern)
+
+
+def skip_excludes(relative, restrict_to_ntfs=False):
+    """Паттерны --exclude для пропущенного файла или папки с плохим именем."""
+    parts = PurePosixPath(relative).parts
+    index = None
+    if restrict_to_ntfs:
+        index, _reason = invalid_component(relative)
+    if index is not None and index < len(parts) - 1:
+        prefix = "/".join(parts[: index + 1])
+        return [escape_filter(prefix), escape_filter(prefix) + "/**"]
+    return [escape_filter(relative)]
+
+
+def list_remote_files(remote):
+    """Все файлы облачной папки (относительные пути)."""
+    res = rclone(["lsf", remote, "--files-only", "-R", "--log-level", "ERROR"], timeout=600)
+    if res.returncode != 0:
+        return None
+    return [line for line in res.stdout.splitlines() if line.strip()]
+
+
+def record_invalid_names(folder, remote, local):
+    """Исключает файлы, имена которых нельзя создать на локальном NTFS."""
+    if "ntfs" not in local_fs_type(local):
+        return []
+    files = list_remote_files(remote)
+    if not files:
+        return []
+    bad = []
+    reasons = {}
+    for relative in files:
+        _index, reason = invalid_component(relative)
+        if reason:
+            bad.append(relative)
+            reasons[relative] = reason
+    if not bad:
+        return []
+    data = load_skip()
+    entries = data.get(folder)
+    if not isinstance(entries, list):
+        entries = []
+        data[folder] = entries
+    index = {str(e.get("path")): e for e in entries if isinstance(e, dict) and e.get("path")}
+    for relative in bad:
+        entry = index.get(relative)
+        if entry is None:
+            entry = {"path": relative, "count": 0}
+            entries.append(entry)
+            index[relative] = entry
+        entry["lastError"] = reasons[relative]
+        entry["lastSeen"] = now_iso()
+        entry["permanent"] = True
+    save_skip(data)
+    for relative in bad:
+        log(f"SKIP [{folder}] {relative} — {reasons[relative]}; файл не синхронизируется")
+    return bad
+
+
+def as_int(value, default, minimum=0, maximum=1000000):
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(minimum, min(maximum, number))
+
+
+def as_bool(value, default=True):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        return value.strip().lower() not in ("", "0", "false", "no", "off", "нет")
+    return default
+
+
+def normalize_folders(folders):
+    """Убирает вложенные папки, если уже выбрана родительская.
+
+    Иначе для Parent и Parent/Child создались бы пересекающиеся bisync-пары.
+    """
+    result = []
+    for folder in sorted({str(f).strip("/") for f in folders if str(f).strip("/")},
+                         key=lambda value: value.count("/")):
+        if not any(folder == parent or folder.startswith(parent + "/")
+                   for parent in result):
+            result.append(folder)
+    return result
+
+
+def load_config():
+    cfg = dict(DEFAULTS)
+    raw = read_json(CONFIG_PATH, {})
+    if isinstance(raw, dict):
+        cfg.update({k: v for k, v in raw.items() if v is not None})
+    if not isinstance(cfg.get("folders"), list):
+        cfg["folders"] = []
+    cfg["folders"] = normalize_folders(
+        [str(f).strip("/ ") for f in cfg["folders"] if str(f).strip("/ ")])
+    cfg["intervalSeconds"] = as_int(cfg.get("intervalSeconds"), 600, 30, 86400)
+    cfg["maxDelete"] = as_int(cfg.get("maxDelete"), 100, 0, 100000)
+    cfg["transfers"] = as_int(cfg.get("transfers"), 8, 1, 32)
+    cfg["checkers"] = as_int(cfg.get("checkers"), 16, 1, 64)
+    cfg["tpslimit"] = as_int(cfg.get("tpslimit"), 4, 0, 50)
+    cfg["skipAfterFailures"] = as_int(cfg.get("skipAfterFailures"), 3, 1, 1000)
+    cfg["maxRunMinutes"] = as_int(cfg.get("maxRunMinutes"), 15, 0, 1440)
+    cfg["stallMinutes"] = as_int(cfg.get("stallMinutes"), 5, 0, 120)
+    for key in ("trackRenames", "createEmptyDirs", "deleteEmptyFolders"):
+        cfg[key] = as_bool(cfg.get(key), True)
+    if not isinstance(cfg.get("excludes"), list):
+        cfg["excludes"] = list(DEFAULTS["excludes"])
+    cfg["excludes"] = [str(p).strip() for p in cfg["excludes"] if str(p).strip()]
+    if not isinstance(cfg.get("notify"), dict):
+        cfg["notify"] = dict(DEFAULTS["notify"])
+    return cfg
+
+
+def slugify(name):
+    slug = re.sub(r"[^\w.\-]+", "_", name.replace("/", "__"), flags=re.UNICODE)[:60]
+    digest = hashlib.sha1(name.encode("utf-8")).hexdigest()[:8]
+    return f"{slug}-{digest}"
+
+
+def remote_path(cfg, folder=""):
+    parts = [p.strip("/") for p in (cfg["remote"], cfg.get("remoteRoot") or "", folder) if p and p.strip("/")]
+    return ":".join([parts[0], "/".join(parts[1:])]) if len(parts) > 1 else parts[0] + ":"
+
+
+def folder_pairs(cfg):
+    root = Path(cfg["localRoot"]).expanduser()
+    for folder in cfg["folders"]:
+        yield folder, remote_path(cfg, folder), root / folder
+
+
+def rclone(args, timeout=180):
+    cmd = [RCLONE, "--config", str(platform.rclone_config()), "--color", "never"] + args
+    try:
+        return subprocess.run(cmd, capture_output=True, encoding="utf-8", timeout=timeout, errors="replace")
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(cmd, 124, "", "timeout")
+
+
+def list_remote_dirs(cfg, prefix=""):
+    """Прямые подпапки prefix ('' = корень) в облаке. Дёшево: max-depth 1."""
+    target = remote_path(cfg, prefix) if prefix else remote_path(cfg)
+    args = ["lsf", target, "--dirs-only", "--max-depth", "1"]
+    for pattern in cfg.get("excludes") or []:
+        args += ["--exclude", str(pattern)]
+    res = rclone(args, timeout=60)
+    if res.returncode != 0:
+        last = (res.stderr or "").strip().splitlines()
+        return None, last[-1] if last else "нет связи с облаком"
+    return {line.rstrip("/") for line in res.stdout.splitlines() if line.strip()}, ""
+
+
+def quota(cfg):
+    res = rclone(["about", remote_path(cfg), "--json"], timeout=60)
+    if res.returncode != 0:
+        return None
+    try:
+        data = json.loads(res.stdout)
+    except ValueError:
+        return None
+    return {
+        "total": data.get("total"),
+        "used": data.get("used"),
+        "free": data.get("free"),
+    }
+
+
+class Status:
+    def __init__(self):
+        self.data = {
+            "updated": now_iso(),
+            "state": "idle",
+            "paused": False,
+            "running": True,
+            "pid": os.getpid(),
+            "folder": None,
+            "percent": None,
+            "speed": None,
+            "eta": None,
+            "transfers": 0,
+            "errors": 0,
+            "lastOk": None,
+            "lastError": None,
+            "lastErrorTime": None,
+            "lastAttempt": None,
+            "cycleFinished": None,
+            "folders": {},
+            "cloudFolders": [],
+            "needsResync": [],
+            "conflicts": [],
+            "conflictCount": 0,
+            "skipped": [],
+            "quota": None,
+            "interval": None,
+        }
+
+    def set(self, **kwargs):
+        self.data.update(kwargs)
+        self.data["updated"] = now_iso()
+
+    def folder(self, name, **kwargs):
+        item = self.data["folders"].setdefault(name, {})
+        item.update(kwargs)
+        self.data["updated"] = now_iso()
+
+    def save(self):
+        write_json(STATUS_PATH, self.data)
+
+
+def parse_stats_line(line, st, folder):
+    """Разбирает JSON-строку лога rclone и обновляет прогресс/ошибки."""
+    try:
+        obj = json.loads(line)
+    except ValueError:
+        return
+    level = (obj.get("level") or "").lower()
+    msg = obj.get("msg") or ""
+    stats = obj.get("stats")
+    if isinstance(stats, dict):
+        total = stats.get("totalBytes") or 0
+        done = stats.get("bytes") or 0
+        percent = None
+        if total:
+            percent = min(100.0, round(done * 100.0 / total, 1))
+        st.set(
+            percent=percent,
+            speed=stats.get("speed") or None,
+            eta=stats.get("eta") or None,
+            transfers=stats.get("transfers") or 0,
+            errors=stats.get("errors") or 0,
+        )
+        st.folder(folder, state="syncing", percent=percent)
+        st.save()
+    if level in ("error", "critical", "fatal"):
+        text = msg
+        obj_path = obj.get("object")
+        if obj_path and obj_path not in msg:
+            text = f"{msg}: {obj_path}"
+        st.set(lastError=text[:500], lastErrorTime=now_iso())
+        st.folder(folder, state="error", error=text[:300])
+        log(f"ERROR [{folder}] {text}")
+
+
+def count_local_files(path, limit=11):
+    """Считает файлы локально, прекращая обход после limit (для дешёвой проверки)."""
+    count = 0
+    try:
+        stack = [path]
+        while stack:
+            current = stack.pop()
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(Path(entry.path))
+                    else:
+                        count += 1
+                        if count >= limit:
+                            return count
+    except OSError:
+        return count
+    return count
+
+
+def mirror_empty_folder(folder, remote, local, cfg, st):
+    """Локальная папка очищена — зеркалируем удаление в облако.
+
+    bisync не отличает «удалили всё локально» от «облако пустое» и
+    прерывается защитой от пустого листинга. По настройке deleteEmptyFolders
+    делаем одностороннее зеркало local -> remote, затем пересоздаём листинги
+    bisync (обе стороны пусты, поэтому resync ничего не возвращает).
+    """
+    log(f"EMPTY [{folder}] локальная папка пуста — удаляю содержимое в облаке")
+    args = ["sync", str(local), remote, "--log-level", "NOTICE"]
+    for pattern in cfg.get("excludes") or []:
+        args += ["--exclude", str(pattern)]
+    if cfg.get("maxDeleteSize"):
+        args += ["--max-delete-size", str(cfg["maxDeleteSize"])]
+    cmd = [RCLONE, "--config", str(platform.rclone_config()),
+           "--color", "never"] + args
+    try:
+        res = subprocess.run(cmd, capture_output=True, encoding="utf-8",
+                             errors="replace", timeout=1800)
+    except subprocess.TimeoutExpired:
+        log(f"EMPTY-FAIL [{folder}] таймаут удаления в облаке")
+        return False, "таймаут удаления в облаке", False, False
+    if res.returncode != 0:
+        last = (res.stderr or "").strip().splitlines()
+        summary = last[-1] if last else f"sync завершился с кодом {res.returncode}"
+        log(f"EMPTY-FAIL [{folder}] {summary}")
+        return False, summary, False, False
+
+    # После очистки облака листинги bisync надо пересоздать. Обе стороны
+    # пусты, поэтому resync безопасен и ничего не «вернёт» из облака.
+    ok, error, needs, safety = run_bisync(folder, remote, local, cfg, st, resync=True)
+    if ok:
+        log(f"EMPTY-OK [{folder}] удалено в облаке")
+    return ok, error, needs, safety
+
+
+def run_bisync(folder, remote, local, cfg, st, resync, dry_run=False, force=False):
+    local.mkdir(parents=True, exist_ok=True)
+    workdir = BISYNC_DIR / slugify(folder)
+    workdir.mkdir(parents=True, exist_ok=True)
+    marker = FIRST_RUN_DIR / f"{slugify(folder)}.done"
+    first_run = not marker.exists()
+
+    args = [
+        "bisync", remote, str(local),
+        "--conflict-resolve", str(cfg["conflictResolve"]),
+        "--conflict-loser", str(cfg["conflictLoser"]),
+        "--recover", "--resilient",
+        "--modify-window", str(cfg.get("modifyWindow") or "2s"),
+        "--retries", "5", "--retries-sleep", "10s", "--low-level-retries", "20",
+        # Зависшие запросы к Яндекс.Диску не должны держать проход часами.
+        "--contimeout", "30s", "--timeout", "2m",
+        "--transfers", str(cfg["transfers"]), "--checkers", str(cfg["checkers"]),
+        "--workdir", str(workdir),
+        "--use-json-log", "--stats", "1s", "--stats-log-level", "NOTICE",
+        "--log-level", "NOTICE",
+        # Время модификации каталогов — косметика. На NTFS каталог, созданный
+        # другим пользователем (root), не даёт сделать chtimes, и bisync падает
+        # с «operation not permitted», прерывая всю синхронизацию папки.
+        "--no-update-dir-modtime",
+    ]
+    if cfg.get("createEmptyDirs", True):
+        args += ["--create-empty-src-dirs"]
+    if cfg.get("trackRenames", True) and not resync and not first_run:
+        # modtime, а не hash: иначе rclone перечитывает содержимое всех файлов
+        # (для папки на 37 ГБ это лишние минуты дискового ввода-вывода на каждом проходе)
+        args += ["--track-renames", "--track-renames-strategy", "modtime",
+                 "--max-delete-renames-aware"]
+    if str(cfg.get("conflictLoser")) == "pathname" and cfg.get("conflictSuffix"):
+        args += ["--conflict-suffix", str(cfg["conflictSuffix"])]
+    if cfg.get("tpslimit"):
+        args += ["--tpslimit", str(cfg["tpslimit"]),
+                 "--tpslimit-burst", str(cfg["tpslimit"])]
+    if cfg.get("maxLock"):
+        args += ["--max-lock", str(cfg["maxLock"])]
+    if cfg.get("bwlimit"):
+        args += ["--bwlimit", str(cfg["bwlimit"])]
+    for pattern in cfg.get("excludes") or []:
+        args += ["--exclude", str(pattern)]
+    # Файлы, которые стабильно не скачиваются (битые объекты в облаке), исключаем,
+    # иначе bisync на каждой попытке уходит в бесконечный --resync.
+    restrict_names = "ntfs" in local_fs_type(local)
+    skip_threshold = max(1, int(cfg.get("skipAfterFailures") or 3))
+    for pattern in skipped_paths(folder, skip_threshold):
+        for exclude in skip_excludes(pattern, restrict_names):
+            args += ["--exclude", exclude]
+    if resync or first_run:
+        args += ["--resync", "--resync-mode", "newer"]
+    if force:
+        args += ["--force"]
+    if int(cfg.get("maxDelete") or 0) > 0:
+        # rclone принимает только целое число файлов (проценты не поддерживаются).
+        args += ["--max-delete", str(int(cfg["maxDelete"]))]
+    if cfg.get("maxDeleteSize"):
+        args += ["--max-delete-size", str(cfg["maxDeleteSize"])]
+    if dry_run:
+        args += ["--dry-run"]
+
+    log(f"START [{folder}] {remote} <-> {local}" + (" (resync)" if resync or first_run else "")
+        + (" (force)" if force else "") + (" (dry-run)" if dry_run else ""))
+    st.set(state="syncing", folder=folder, percent=None, speed=None, eta=None,
+           transfers=0, errors=0, lastAttempt=now_iso())
+    st.folder(folder, state="syncing", percent=None)
+    st.save()
+
+    global CURRENT_PROC
+    needs_resync = False
+    safety_abort = False
+    empty_local = False
+    empty_remote = False
+    errors = []
+    failed_paths = []
+    cmd = [RCLONE, "--config", str(platform.rclone_config()), "--color", "never"] + args
+    timed_out = threading.Event()
+    watchdog = None
+    proc = None
+    limit_min = int(cfg.get("maxRunMinutes") or 0)
+    if not (resync or first_run) and limit_min > 0:
+        def _watchdog():
+            if proc is not None and proc.poll() is None:
+                timed_out.set()
+                log(f"TIMEOUT [{folder}] проход идёт дольше {limit_min} мин — прерываю")
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+        watchdog = threading.Timer(limit_min * 60, _watchdog)
+        watchdog.daemon = True
+        watchdog.start()
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                encoding="utf-8", errors="replace", bufsize=1)
+        CURRENT_PROC = proc
+        assert proc.stderr is not None
+        stall_min = int(cfg.get("stallMinutes") or 0)
+        last_activity = time.monotonic()
+        last_progress = None
+        last_file = ""
+        for line in proc.stderr:
+            line = line.rstrip("\n")
+            if not line:
+                continue
+            if line.startswith("{"):
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    record = {}
+                stats = record.get("stats")
+                if isinstance(stats, dict):
+                    # Прогресс = переданные байты, число передач или проверок.
+                    # Если ничего из этого не меняется, проход завис на запросе
+                    # к облаку (rclone не всегда срабатывает своим --timeout).
+                    progress = (stats.get("bytes"), stats.get("transfers"),
+                                stats.get("checks"))
+                    transferring = stats.get("transferring") or []
+                    if transferring and isinstance(transferring, list) and transferring:
+                        last_file = str(transferring[0].get("name") or "")
+                    if progress != last_progress:
+                        last_progress = progress
+                        last_activity = time.monotonic()
+                    elif stall_min and time.monotonic() - last_activity > stall_min * 60:
+                        timed_out.set()
+                        where = f" (файл: {last_file})" if last_file else ""
+                        log(f"STALL [{folder}] нет прогресса {stall_min} мин{where} — прерываю проход")
+                        try:
+                            proc.terminate()
+                        except OSError:
+                            pass
+                        last_activity = time.monotonic()
+                parse_stats_line(line, st, folder)
+                low = line.lower()
+                level = (record.get("level") or "").lower()
+                message = record.get("msg") or ""
+                msg_low = message.lower()
+                # Сообщения rclone не теряем: без них в sync.log не видно причин
+                # сбоев (конфликты, safety abort, ошибки отдельных файлов).
+                if (level in ("notice", "warning", "error", "critical", "fatal")
+                        and not record.get("stats")):
+                    text = str(message).strip()
+                    if text and "failed to bisync" not in text.lower():
+                        obj = str(record.get("object") or "").strip()
+                        where = f" {obj}:" if obj and obj not in text else ""
+                        log(f"[{folder}] {level.upper()}:{where} {text[:500]}")
+                if "empty current path2" in msg_low:
+                    empty_local = True
+                elif "empty current path1" in msg_low:
+                    empty_remote = True
+                if level in ("error", "critical", "fatal") and message:
+                    errors.append(message[:300])
+                    if "failed to open source object" in message.lower():
+                        object_path = str(record.get("object") or "").strip()
+                        if object_path:
+                            failed_paths.append(object_path)
+                if "conflict" in message.lower() and len(CYCLE_CONFLICTS) < 100:
+                    CYCLE_CONFLICTS.append({
+                        "folder": folder,
+                        "time": now_iso(),
+                        "message": message[:300],
+                    })
+                elif ("new or changed in both paths" in message.lower()
+                      and len(CYCLE_CONFLICTS) < 100):
+                    clean = re.sub(r"\x1b\[[0-9;]*m", "", message).strip()
+                    entry = {"folder": folder, "time": now_iso(), "message": clean[:300]}
+                    if entry not in CYCLE_CONFLICTS:
+                        CYCLE_CONFLICTS.append(entry)
+                if "safety abort" in low:
+                    safety_abort = True
+                    errors.append(line[:300])
+                if "bisync critical error" in low or "cannot find prior listing" in low or "bisync aborted" in low:
+                    needs_resync = True
+                    errors.append(line[:300])
+            else:
+                log(f"[{folder}] {line}")
+                low = line.lower()
+                if "empty current path2" in low:
+                    empty_local = True
+                elif "empty current path1" in low:
+                    empty_remote = True
+                if "safety abort" in low:
+                    safety_abort = True
+                    errors.append(line[:300])
+                if "critical" in low or "aborted" in low or "error" in low:
+                    errors.append(line[:300])
+                    if "critical" in low or "aborted" in low:
+                        needs_resync = True
+        code = proc.wait()
+        CURRENT_PROC = None
+    except Exception as exc:  # noqa: BLE001
+        CURRENT_PROC = None
+        log(f"EXC [{folder}] {exc}")
+        return False, str(exc), False, False
+    finally:
+        if watchdog is not None:
+            watchdog.cancel()
+
+    # Сторож прервал проход: rclone успевает корректно закрыться, но проход
+    # не доведён до конца — показываем это как ошибку и повторим на следующем цикле.
+    if timed_out.is_set() and not STOP:
+        if last_file:
+            # Зависший файл запоминаем как «пропущенный»: со следующего прохода
+            # он будет исключён и не повесит синхронизацию снова.
+            newly = record_failures(folder, [last_file], "зависание при передаче",
+                                    cfg.get("skipAfterFailures", 3))
+            if any(str(e.get("path")) == last_file for e in newly):
+                log(f"SKIP [{folder}] {last_file} — зависание при передаче, исключён из синхронизации")
+            else:
+                log(f"STALL [{folder}] {last_file} — зависание при передаче, попытка будет повторена")
+        message = "проход прерван: зависание запроса или превышен лимит времени"
+        log(f"TIMEOUT [{folder}] {message}")
+        return False, message, False, False
+
+    # Остановка демона (SIGTERM/SIGINT) — это не ошибка синхронизации.
+    # Не помечаем папку проблемной и не запускаем resync (иначе он вернёт файлы).
+    if STOP or (isinstance(code, int) and (code < 0 or code == 143)):
+        log(f"STOP [{folder}] синхронизация прервана остановкой демона")
+        return True, "", False, False
+
+    summary = errors[-1] if errors else f"rclone завершился с кодом {code}"
+    if "max delete" in summary.lower() or "max-delete" in summary.lower():
+        needs_resync = False
+
+    # Имена, которые нельзя создать на NTFS (например, время с «:» в сканах),
+    # валят bisync с невнятным «invalid argument». Исключаем их и повторяем
+    # проход, чтобы остальные файлы синхронизировались.
+    invalid_name_error = any(
+        "invalid argument" in str(item).lower() and ".partial" in str(item).lower()
+        for item in errors)
+    if invalid_name_error and not dry_run:
+        skipped_now = record_invalid_names(folder, remote, local)
+        if skipped_now:
+            needs_resync = True
+            summary = (f"файлов с именами, недопустимыми на локальном диске: "
+                       f"{len(skipped_now)} — исключены из синхронизации")
+
+    # Защита bisync от пустого листинга. Если локальную папку очистили
+    # полностью, bisync отказывается удалять облако и просит resync,
+    # который вернул бы файлы. По настройке удаляем облако зеркалом.
+    if (empty_local or empty_remote) and not resync and not dry_run:
+        if empty_local and as_bool(cfg.get("deleteEmptyFolders"), True):
+            return mirror_empty_folder(folder, remote, local, cfg, st)
+        reason = ("локальная папка пуста — удаление в облаке отключено "
+                  "(deleteEmptyFolders=false)" if empty_local
+                  else "облачная папка пуста — синхронизация приостановлена")
+        log(f"EMPTY [{folder}] {reason}")
+        return False, reason, False, False
+
+    unique_failures = sorted(set(failed_paths))
+    if unique_failures:
+        if len(unique_failures) <= 5:
+            log(f"COPY-FAIL [{folder}] не удалось получить: {len(unique_failures)} файл(ов)")
+            newly = record_failures(folder, unique_failures, summary,
+                                    cfg.get("skipAfterFailures", 3))
+            for entry in newly:
+                log(f"SKIP [{folder}] {entry['path']} — {entry.get('count')} ошибок, исключён")
+            if newly:
+                # Состав фильтров изменился — следующий проход должен быть resync.
+                needs_resync = True
+        else:
+            log(f"COPY-FAIL [{folder}] ошибок: {len(unique_failures)} — похоже на сбой сети, "
+                "автоматически не исключаю")
+
+    if code == 0:
+        if not dry_run:
+            try:
+                marker.parent.mkdir(parents=True, exist_ok=True)
+                marker.write_text(now_iso(), encoding="utf-8")
+            except OSError:
+                pass
+        log(f"OK [{folder}]")
+        return True, "", False, False
+
+    log(f"FAIL [{folder}] code={code}: {summary}")
+    return False, summary, needs_resync, safety_abort
+
+
+def read_resync_request():
+    path = FLAGS_DIR / "resync"
+    if not path.exists():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        payload = "all"
+    finally:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+    return payload
+
+
+def wait_interval(seconds):
+    """Спит, но просыпается на flags/now и флаг паузы."""
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if STOP:
+            return
+        if (FLAGS_DIR / "now").exists():
+            try:
+                reason = (FLAGS_DIR / "now").read_text(encoding="utf-8").strip() or "?"
+            except OSError:
+                reason = "?"
+            try:
+                (FLAGS_DIR / "now").unlink()
+            except OSError:
+                pass
+            log(f"пробуждение по flags/now ({reason})")
+            return
+        if (FLAGS_DIR / "pause").exists():
+            return
+        time.sleep(1)
+
+
+def cycle(cfg, st, dry_run=False):
+    global CYCLE_CONFLICTS
+    CYCLE_CONFLICTS = []
+    resync_request = read_resync_request()
+    resync_all = resync_request == "all"
+    resync_set = set(resync_request) if isinstance(resync_request, list) else set()
+
+    # Диск с локальными копиями может ещё не смонтироваться при загрузке системы.
+    # Без этой проверки каталог создался бы на корневой ФС и туда уехали бы все данные.
+    guard = (cfg.get("requireMount") or "").strip()
+    if guard:
+        mount_path = Path(guard).expanduser()
+        if not os.path.ismount(mount_path):
+            message = f"диск {mount_path} не смонтирован — синхронизация приостановлена"
+            st.set(state="error", lastError=message, lastErrorTime=now_iso())
+            st.save()
+            log("MOUNT: " + message)
+            return "mount"
+
+    top, cloud_error = list_remote_dirs(cfg, "")
+    if top is None:
+        st.set(state="offline", lastError=cloud_error, lastErrorTime=now_iso())
+        st.save()
+        log(f"OFFLINE: {cloud_error}")
+        return
+
+    # Выбранные папки проверяем по листингу их родителя: это дешевле, чем
+    # рекурсивный обход всего облака, и работает для вложенных путей.
+    parent_cache = {"": top}
+    pending = []
+    missing = []
+    for folder in cfg["folders"]:
+        parent = folder.rsplit("/", 1)[0] if "/" in folder else ""
+        if parent not in parent_cache:
+            stems, _err = list_remote_dirs(cfg, parent)
+            parent_cache[parent] = stems if stems is not None else set()
+        leaf = folder.rsplit("/", 1)[-1]
+        if leaf in parent_cache[parent]:
+            pending.append(folder)
+        else:
+            missing.append(folder)
+
+    # Полный список для индикатора: верхний уровень + выбранные + кэш
+    # (полное дерево обновляется кнопкой «Обновить список из облака»).
+    cached = read_json(CLOUD_CACHE, [])
+    dirs = set(top) | set(cfg["folders"])
+    if isinstance(cached, list):
+        dirs |= {str(x).strip("/") for x in cached if str(x).strip("/")}
+
+    root = Path(cfg["localRoot"]).expanduser()
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        st.set(state="error", lastError=f"локальный каталог недоступен: {exc}", lastErrorTime=now_iso())
+        st.save()
+        return
+
+    st.set(state="idle", folder=None, percent=None, speed=None, eta=None, transfers=0,
+           cloudFolders=sorted(dirs), skipped=skipped_summary())
+    st.save()
+
+    for folder in missing:
+        st.folder(folder, state="missing", error="папка не найдена в облаке")
+    if missing:
+        st.set(lastError="Папки не найдены в облаке: " + ", ".join(missing), lastErrorTime=now_iso())
+
+    if not pending:
+        st.set(state="idle", needsResync=list(missing),
+               cycleFinished=now_iso(), conflicts=[], conflictCount=0,
+               skipped=skipped_summary())
+        st.save()
+        return
+
+    all_ok = True
+    for index, folder in enumerate(pending):
+        if STOP:
+            break
+        if (FLAGS_DIR / "pause").exists():
+            st.set(state="paused")
+            st.save()
+            return
+        remote, local = next((r, l) for f, r, l in folder_pairs(cfg) if f == folder)
+        st.set(folder=folder)
+        requested_resync = resync_all or folder in resync_set
+        ok, error, needs, safety = run_bisync(
+            folder, remote, local, cfg, st,
+            resync=requested_resync,
+            dry_run=dry_run,
+        )
+        # «Изменились все файлы» — штатная ситуация для папки из одного-двух файлов.
+        # Для маленьких папок повторяем с --force, для больших просим пересинхронизацию.
+        if not ok and safety and not dry_run and count_local_files(local) <= 10:
+            log(f"RETRY [{folder}] safety abort на маленькой папке, повтор с --force")
+            ok, error, needs, safety = run_bisync(
+                folder, remote, local, cfg, st,
+                resync=requested_resync,
+                dry_run=dry_run, force=True,
+            )
+        # «Critical error» / потерянные листинги лечатся пересинхронизацией,
+        # но только один раз: повторный авто-resync возвращал бы удалённые файлы.
+        hold = BISYNC_DIR / slugify(folder) / ".auto-resync-failed"
+        hold_age = None
+        if hold.exists():
+            try:
+                hold_age = time.time() - datetime.fromisoformat(
+                    hold.read_text(encoding="utf-8").strip()).timestamp()
+            except (OSError, ValueError):
+                hold_age = 0.0
+        # «Пустой предыдущий листинг» — не опасная ошибка: resync в этом случае
+        # только копирует файлы и ничего не удаляет. Поэтому такую ошибку лечим
+        # даже после сработавшего предохранителя, но не чаще раза в 30 минут.
+        empty_prior = "empty prior" in (error or "").lower()
+        allow_auto = hold_age is None or (empty_prior and hold_age >= 1800)
+        if (not ok and needs and not requested_resync and not dry_run
+                and "max delete" not in error.lower() and allow_auto):
+            log(f"RETRY [{folder}] требуется resync, повторяю автоматически (однократно)")
+            ok, error, needs, safety = run_bisync(
+                folder, remote, local, cfg, st,
+                resync=True, dry_run=dry_run,
+            )
+            if not ok:
+                try:
+                    hold.parent.mkdir(parents=True, exist_ok=True)
+                    hold.write_text(now_iso(), encoding="utf-8")
+                except OSError:
+                    pass
+        if ok:
+            try:
+                hold.unlink()
+            except OSError:
+                pass
+            st.folder(folder, state="ok", error=None, lastOk=now_iso())
+            st.set(lastOk=now_iso(), lastError=None)
+        else:
+            all_ok = False
+            st.folder(folder, state="needs-resync" if needs else "error", error=error)
+            st.set(lastError=error, lastErrorTime=now_iso())
+        st.set(needsResync=[f for f, v in st.data["folders"].items()
+                            if v.get("state") in ("needs-resync", "error")])
+        st.save()
+
+    st.set(state="idle" if all_ok else "error", folder=None, percent=None, speed=None,
+           eta=None, transfers=0, lastAttempt=now_iso(), cycleFinished=now_iso(),
+           conflicts=CYCLE_CONFLICTS[-50:], conflictCount=len(CYCLE_CONFLICTS),
+           skipped=skipped_summary())
+    st.save()
+
+
+def quota_cycle(cfg, st):
+    q = quota(cfg)
+    if q:
+        st.set(quota=q)
+        st.save()
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--once", action="store_true", help="один проход и выход")
+    parser.add_argument("--dry-run", action="store_true", help="пробный проход без изменений")
+    args = parser.parse_args()
+
+    for directory in (STATE_DIR, LOG_PATH.parent, FLAGS_DIR, BISYNC_DIR, FIRST_RUN_DIR):
+        directory.mkdir(parents=True, exist_ok=True)
+
+    lock = platform.FileLock(LOCK_PATH)
+    if not lock.acquire():
+        print("уже запущен другой экземпляр синхронизации", file=sys.stderr)
+        return 1
+
+    def on_signal(_signum, _frame):
+        global STOP
+        STOP = True
+        if CURRENT_PROC is not None:
+            try:
+                CURRENT_PROC.terminate()
+            except OSError:
+                pass
+
+    # Эксклюзивная блокировка демона получена, значит других проходов нет:
+    # блокировки bisync, оставшиеся от аварийного завершения, можно смело убрать.
+    stale = 0
+    for lock_file in BISYNC_DIR.glob("*/*.lck"):
+        try:
+            lock_file.unlink()
+            stale += 1
+        except OSError:
+            pass
+    if stale:
+        log(f"удалено старых блокировок bisync: {stale}")
+
+    platform.install_signal_handlers(on_signal)
+
+    st = Status()
+    st.set(paused=(FLAGS_DIR / "pause").exists(), interval=load_config()["intervalSeconds"])
+    st.save()
+    log("=== демон запущен ===")
+
+    # None, а не 0.0: time.monotonic() после загрузки ПК начинается с нуля,
+    # и с 0.0 первая квота запрашивалась бы только через 15 минут.
+    last_quota = None
+    while not STOP:
+        cfg = load_config()
+        st.set(interval=cfg["intervalSeconds"])
+
+        if (FLAGS_DIR / "pause").exists():
+            st.set(state="paused", paused=True)
+            st.save()
+            time.sleep(2)
+            continue
+
+        st.set(paused=False)
+        if last_quota is None or time.monotonic() - last_quota > 900:
+            quota_cycle(cfg, st)
+            last_quota = time.monotonic()
+
+        cycle(cfg, st, dry_run=args.dry_run)
+
+        if args.once:
+            break
+        # Если диск не смонтирован, ждём минуту и пробуем снова, а не полчаса.
+        wait_interval(60 if st.data.get("state") == "error"
+                      and (st.data.get("lastError") or "").startswith("диск ")
+                      else cfg["intervalSeconds"])
+
+    final_state = st.data.get("state") or "idle"
+    if final_state in ("syncing", "idle") and (FLAGS_DIR / "pause").exists():
+        final_state = "paused"
+    st.set(running=False, state=final_state)
+    st.save()
+    log("=== демон остановлен ===")
+    lock.release()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

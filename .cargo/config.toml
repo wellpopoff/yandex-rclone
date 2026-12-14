@@ -1,0 +1,14 @@
+# Общая конфигурация Cargo для всего проекта.
+#
+# Windows: статический CRT. Без этого exe зависят от VCRUNTIME140.dll,
+# которого нет в чистой Windows 10/11 (он ставится только вместе с
+# VC++ Redistributable). Со статическим CRT установщик самодостаточен:
+# нужны только системные DLL, уже присутствующие в Windows.
+#
+# Секции привязаны к таргету, поэтому сборки для Linux и macOS не меняются.
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

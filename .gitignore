@@ -1,0 +1,42 @@
+# Сборочный мусор
+target/
+build/
+dist/
+*.spec
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Релизные артефакты: только локально / GitHub Releases
+/packaging/**
+!/packaging/.gitkeep
+!/packaging/SHA256SUMS
+
+# Бинарники
+*.exe
+*.run
+*.dmg
+*.msi
+*.AppImage
+
+# ОС и редакторы
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
+*.swp
+*~
+
+# Локальные логи и секреты
+*.log
+*.tmp
+.env
+
+# Генерируемый манифест payload (пересоздаётся build-installer.sh)
+python/installer/manifest.json

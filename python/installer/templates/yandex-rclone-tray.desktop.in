@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Яндекс.Диск (rclone)
+Comment=Индикатор синхронизации Яндекс.Диска через rclone
+Exec=@PYTHON@ @HOME@/.local/bin/yandex-rclone-tray
+Icon=@HOME@/.local/share/yandex-rclone/icons/yd-idle.svg
+Terminal=false
+Categories=Network;FileTransfer;
+StartupNotify=false
+X-GNOME-Autostart-enabled=true
+X-GNOME-Autostart-Delay=3
+X-KDE-autostart-after=panel

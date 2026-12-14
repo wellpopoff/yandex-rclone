@@ -1,0 +1,1084 @@
+#!/usr/bin/env python3
+"""yandex-rclone-control — небольшая утилита для плазмоида Plasma.
+
+Плазмоид не умеет напрямую читать файлы и ходить в D-Bus, поэтому все
+действия идут через этот скрипт: он печатает JSON со статусом и выполняет
+команды (синхронизировать, пауза, папки, настройки и т.д.).
+
+Команды:
+  status                 JSON со текущим состоянием (для QML)
+  sync                   синхронизировать сейчас
+  pause | resume         пауза / продолжение
+  start | stop           запустить / остановить службу
+  handoff                передать изменения и уведомить о завершении
+  set-folder NAME on|off включить/выключить папку
+  refresh-folders        обновить список папок из облака
+  cloud-folders          быстрый кэш списка папок
+  resync                 полная пересинхронизация
+  open-folder|open-log|open-web
+  settings               открыть окно настроек (GTK, не-KDE)
+  get-config             вернуть config.json для страницы настроек
+  set-config '<json>'    сохранить настройки из страницы конфигурации
+  set-config-bg '<json>' то же, но отдельным процессом (переживает закрытие окна)
+  link-menu on|off       пункт «Яндекс.Диск» в контекстном меню Dolphin
+  pick-folder [start]    выбрать папку через kdialog
+  autostart on|off       включить/выключить автозапуск службы
+  autostart-bg on|off    то же, но отдельным процессом
+  restart                перезапустить службу
+  add-to-panel|remove-from-panel
+  watch-handoff          (служебная) ждёт завершения и уведомляет
+"""
+import yandex_rclone_platform as platform
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+sys.unraisablehook = lambda *args: None  # обрыв листинга — не ошибка
+import time
+from datetime import datetime
+from pathlib import Path
+
+HOME = Path.home()
+CONFIG = platform.config_dir() / "config.json"
+STATE = platform.state_dir()
+STATUS = STATE / "status.json"
+FLAGS = STATE / "flags"
+SKIP = STATE / "skip.json"
+CLOUD_CACHE = STATE / "cloud-folders.json"
+LOG_PATH = STATE / "logs" / "sync.log"
+HANDOFF_LOG = STATE / "logs" / "handoff.log"
+HANDOFF_LOCK = STATE / "handoff.watch.lock"
+HANDOFF_MARK = FLAGS / "handoff"
+SERVICEMENU_DIR = HOME / ".local/share/kio/servicemenus"
+SERVICEMENU_FILE = SERVICEMENU_DIR / "yandex-rclone-link.desktop"
+SHARE_DIR = platform.share_dir()
+SERVICEMENU_STORE = SHARE_DIR / "servicemenus"
+LINK_DEFAULTS = {
+    "enabled": True,
+    "copyToClipboard": True,
+    "notify": True,
+    "autoUpload": True,
+    "remote": "",
+}
+
+def log_handoff(message):
+    """Журнал фоновой передачи: по нему видно, когда реально всё уехало."""
+    try:
+        HANDOFF_LOG.parent.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
+        with HANDOFF_LOG.open("a", encoding="utf-8") as fh:
+            fh.write(f"{stamp} {message}\n")
+    except OSError:
+        pass
+
+
+def handoff_running():
+    """Идёт ли уже передача: свежий маркер (watcher обновляет его каждые 3 с)."""
+    try:
+        age = time.time() - HANDOFF_MARK.stat().st_mtime
+    except OSError:
+        return False
+    if age <= 90:
+        return True
+    try:
+        HANDOFF_MARK.unlink()
+    except OSError:
+        pass
+    return False
+
+
+def claim_handoff():
+    """Атомарно занимает передачу. False — она уже идёт."""
+    if handoff_running():
+        return False
+    FLAGS.mkdir(parents=True, exist_ok=True)
+    for _ in range(2):
+        try:
+            fd = os.open(HANDOFF_MARK, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            if handoff_running():
+                return False
+            continue
+        except OSError:
+            return True
+        try:
+            os.write(fd, str(os.getpid()).encode())
+        finally:
+            os.close(fd)
+        return True
+    return False
+
+RCLONE_CONF = platform.rclone_config()
+TRAY = platform.script_path("yandex-rclone-tray")
+SERVICE = "yandex-rclone-sync.service"
+PLASMOID_ID = "org.yandex.rclone"
+
+STATE_TEXT = {
+    "idle": "Ожидание изменений",
+    "syncing": "Синхронизация",
+    "paused": "Пауза",
+    "error": "Ошибка",
+    "offline": "Нет связи с облаком",
+    "stopped": "Служба остановлена",
+}
+
+_RCLONE_VERSION = None
+_ENABLED_CACHE = (0.0, False)
+
+DEFAULT_EXCLUDES = [
+    "~$*", ".~lock.*", "*.tmp", ".goutputstream-*", ".DS_Store", "desktop.ini",
+    "**/node_modules/**", "**/.deps/**", "**/.deps-macos/**", "**/__pycache__/**",
+    "**/*.pyc", "**/.venv/**", "**/venv/**", "**/dist/**", "**/build/**",
+    "**/_toolchain/**", "**/.pnpm-store/**",
+]
+
+
+def default_config():
+    return {
+        "remote": "yandex",
+        "remoteRoot": "",
+        "localRoot": str(HOME / "YandexDisk"),
+        "requireMount": "",
+        "folders": [],
+        "intervalSeconds": 600,
+        "bwlimit": "",
+        "conflictResolve": "newer",
+        "conflictLoser": "delete",
+        "conflictSuffix": "conflict",
+        "maxDelete": 100,
+        "maxDeleteSize": "1G",
+        "maxLock": "2m",
+        "transfers": 8,
+        "checkers": 16,
+        "tpslimit": 4,
+        "modifyWindow": "2s",
+        "trackRenames": True,
+        "createEmptyDirs": True,
+        "deleteEmptyFolders": True,
+        "skipAfterFailures": 3,
+        "excludes": list(DEFAULT_EXCLUDES),
+        "notify": {"done": True, "errors": True, "conflicts": True},
+        "links": dict(LINK_DEFAULTS),
+    }
+
+
+# ---------- общие помощники ----------
+
+def read_json(path, default):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path, data):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
+def load_config():
+    cfg = read_json(CONFIG, {})
+    return cfg if isinstance(cfg, dict) else {}
+
+
+def normalize_folders(folders):
+    """Убирает вложенные папки, если уже выбрана родительская."""
+    result = []
+    for folder in sorted({str(f).strip("/") for f in folders if str(f).strip("/")},
+                         key=lambda value: value.count("/")):
+        if not any(folder == parent or folder.startswith(parent + "/")
+                   for parent in result):
+            result.append(folder)
+    return result
+
+
+def systemctl(*args):
+    return platform.service_control(*args)
+
+
+def service_active():
+    res = systemctl("is-active", SERVICE)
+    return bool(res and res.stdout.strip() == "active")
+
+
+def service_enabled():
+    global _ENABLED_CACHE
+    now = time.monotonic()
+    if now - _ENABLED_CACHE[0] < 30:
+        return _ENABLED_CACHE[1]
+    res = systemctl("is-enabled", SERVICE)
+    value = bool(res and res.stdout.strip() == "enabled")
+    _ENABLED_CACHE = (now, value)
+    return value
+
+
+def notify(title, body):
+    platform.notify(title, body)
+
+
+def open_path(target):
+    return platform.open_path(target)
+
+
+def rclone_version():
+    global _RCLONE_VERSION
+    if _RCLONE_VERSION is None:
+        try:
+            res = subprocess.run([platform.find_rclone(), "version"], capture_output=True,
+                                 encoding="utf-8", errors="replace", timeout=10)
+            _RCLONE_VERSION = (res.stdout.splitlines() or ["rclone не найден"])[0]
+        except (OSError, subprocess.TimeoutExpired):
+            _RCLONE_VERSION = "rclone не найден"
+    return _RCLONE_VERSION
+
+
+def wake_daemon():
+    FLAGS.mkdir(parents=True, exist_ok=True)
+    (FLAGS / "now").write_text("plasmoid", encoding="utf-8")
+    if not service_active():
+        systemctl("start", SERVICE)
+
+
+def fmt_bytes(value):
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return ""
+    for unit in ("Б", "КБ", "МБ", "ГБ", "ТБ"):
+        if abs(value) < 1024 or unit == "ТБ":
+            return f"{value:.0f} {unit}" if unit == "Б" else f"{value:.1f} {unit}"
+        value /= 1024
+    return ""
+
+
+def fmt_eta(seconds):
+    try:
+        seconds = int(seconds)
+    except (TypeError, ValueError):
+        return ""
+    if seconds < 0:
+        return ""
+    if seconds < 60:
+        return f"{seconds} с"
+    if seconds < 3600:
+        return f"{seconds // 60} мин {seconds % 60} с"
+    return f"{seconds // 3600} ч {(seconds % 3600) // 60} мин"
+
+
+def fmt_elapsed(iso):
+    if not iso:
+        return ""
+    try:
+        started = datetime.fromisoformat(iso)
+        seconds = int((datetime.now().astimezone() - started).total_seconds())
+    except ValueError:
+        return ""
+    if seconds < 60:
+        return f"{seconds} с"
+    if seconds < 3600:
+        return f"{seconds // 60} мин"
+    return f"{seconds // 3600} ч {(seconds % 3600) // 60} мин"
+
+
+def detail_text(status, state, paused, active):
+    if state == "syncing" and status.get("percent") is None:
+        elapsed = fmt_elapsed(status.get("lastAttempt"))
+        return "обход файлов" + (f" · {elapsed}" if elapsed else "")
+    if state == "syncing":
+        bits = []
+        if status.get("speed"):
+            bits.append(fmt_bytes(status["speed"]) + "/с")
+        if status.get("eta"):
+            bits.append("осталось " + fmt_eta(status["eta"]))
+        if status.get("transfers"):
+            bits.append(f"{int(status['transfers'])} файл(ов)")
+        return " · ".join(bits)
+    if state == "error":
+        return (status.get("lastError") or "см. журнал")[:160]
+    if state == "offline":
+        return (status.get("lastError") or "проверьте сеть")[:160]
+    if paused and not active:
+        return "нажмите «Запустить службу»"
+    return ""
+
+
+# ---------- статус ----------
+
+def collect_status(brief=False):
+    status = read_json(STATUS, {})
+    cfg = load_config()
+    active = service_active()
+    paused = (FLAGS / "pause").exists() or bool(status.get("paused"))
+    state = status.get("state") or "idle"
+    if not active:
+        state = "stopped"
+    elif paused:
+        state = "paused"
+
+    conflicts = status.get("conflicts")
+    if not isinstance(conflicts, list):
+        conflicts = []
+    skipped = status.get("skipped")
+    if not isinstance(skipped, list):
+        skipped = []
+
+    cloud = status.get("cloudFolders")
+    if not isinstance(cloud, list) or not cloud:
+        cloud = read_json(CLOUD_CACHE, [])
+    if not isinstance(cloud, list):
+        cloud = []
+
+    return {
+        "ok": True,
+        "state": state,
+        "stateText": STATE_TEXT.get(state, state),
+        "paused": paused,
+        "active": active,
+        "enabled": service_enabled(),
+        "folder": status.get("folder") or "",
+        "percent": status.get("percent"),
+        "speed": status.get("speed"),
+        "eta": status.get("eta"),
+        "transfers": int(status.get("transfers") or 0),
+        "detail": detail_text(status, state, paused, active),
+        "lastOk": status.get("lastOk"),
+        "lastError": status.get("lastError"),
+        "lastAttempt": status.get("lastAttempt"),
+        "cycleFinished": status.get("cycleFinished"),
+        "conflictCount": int(status.get("conflictCount") or 0),
+        "conflicts": conflicts[-50:],
+        "skipped": skipped,
+        "quota": status.get("quota") or {},
+        "folders": normalize_folders(cfg.get("folders") or []),
+        "cloudFolders": [] if brief else list(cloud),
+        "localRoot": cfg.get("localRoot") or str(HOME / "YandexDisk"),
+        "intervalSeconds": int(cfg.get("intervalSeconds") or 600),
+        "conflictResolve": cfg.get("conflictResolve") or "newer",
+        "conflictLoser": cfg.get("conflictLoser") or "delete",
+        "notify": cfg.get("notify") or {},
+        "rclone": rclone_version(),
+        "configPath": str(CONFIG),
+        "logPath": str(LOG_PATH),
+        "plasmoid": PLASMOID_ID,
+    }
+
+
+# ---------- действия ----------
+
+def cmd_sync():
+    paused = (FLAGS / "pause").exists()
+    wake_daemon()
+    if paused:
+        notify("Яндекс.Диск",
+               "Синхронизация на паузе. Нажмите «Продолжить» — изменения отправятся сразу.")
+        return {"ok": True, "paused": True}
+    return {"ok": True}
+
+
+def cmd_pause():
+    FLAGS.mkdir(parents=True, exist_ok=True)
+    (FLAGS / "pause").write_text("1", encoding="utf-8")
+    return {"ok": True}
+
+
+def cmd_resume():
+    (FLAGS / "pause").unlink(missing_ok=True)
+    systemctl("start", SERVICE)
+    return {"ok": True}
+
+
+def cmd_start():
+    (FLAGS / "pause").unlink(missing_ok=True)
+    systemctl("start", SERVICE)
+    return {"ok": True}
+
+
+def cmd_stop():
+    systemctl("stop", SERVICE)
+    return {"ok": True}
+
+
+def cmd_handoff():
+    if not claim_handoff():
+        # Передача уже идёт — второй watcher не нужен, иначе будут дубли уведомлений.
+        log_handoff("повторное нажатие: передача уже выполняется")
+        return {"ok": True, "already": True}
+    was_paused = (FLAGS / "pause").exists()
+    (FLAGS / "pause").unlink(missing_ok=True)
+    wake_daemon()
+    body = "Синхронизирую изменения. Дождитесь уведомления о завершении."
+    if was_paused:
+        body = "Пауза снята. " + body
+    notify("Яндекс.Диск", body)
+    log_handoff("запуск передачи" + (" (пауза снята)" if was_paused else ""))
+    try:
+        platform.popen_script("yandex-rclone-control", "watch-handoff",
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              start_new_session=True)
+    except OSError:
+        try:
+            HANDOFF_MARK.unlink()
+        except OSError:
+            pass
+    return {"ok": True}
+
+
+def cmd_watch_handoff():
+    """Ждёт, пока флаг синхронизации будет обработан и цикл после него завершится.
+
+    Нельзя ориентироваться только на cycleFinished: если нажали во время
+    идущего прохода, он завершится уже после нажатия, а настоящий цикл по флагу
+    пойдёт следом. Поэтому ждём: флаг исчез, сменился cycleFinished и проход
+    не идёт.
+    """
+    guard = platform.FileLock(HANDOFF_LOCK)
+    owns = guard.acquire()
+    if not owns:
+        log_handoff("второй watcher не нужен — уже работает первый")
+        return {"ok": False, "error": "already running"}
+
+    started = datetime.now().astimezone()
+    deadline = time.monotonic() + 3600
+    baseline = None
+    log_handoff("watcher стартовал")
+    try:
+        while time.monotonic() < deadline:
+            status = read_json(STATUS, {})
+            state = status.get("state") or "idle"
+            finished = status.get("cycleFinished")
+            if (FLAGS / "now").exists():
+                baseline = None            # запрос ещё не принят (или пришёл новый)
+            elif baseline is None and finished:
+                baseline = finished        # флаг принят: этот цикл не считаем
+            elif baseline is not None and state != "syncing" and finished and finished != baseline:
+                try:
+                    done = datetime.fromisoformat(finished)
+                except ValueError:
+                    done = None
+                if done and done >= started:
+                    if state in ("error", "offline"):
+                        log_handoff(f"завершено с ошибкой (state={state})")
+                        notify("Яндекс.Диск: передача",
+                               "Синхронизация завершилась с ошибкой — проверьте журнал.")
+                    else:
+                        log_handoff(f"готово (state={state}, cycleFinished={finished})")
+                        notify("Яндекс.Диск",
+                               "Все изменения в облаке. Можно переключаться на другой ПК.")
+                    return {"ok": True}
+            try:
+                HANDOFF_MARK.touch()
+            except OSError:
+                pass
+            time.sleep(3)
+    finally:
+        if owns:
+            try:
+                HANDOFF_MARK.unlink()
+            except OSError:
+                pass
+        if guard is not None:
+            guard.release()
+    log_handoff("таймаут: передача не завершилась за час")
+    notify("Яндекс.Диск", "Передача не завершилась за час. Проверьте статус.")
+    return {"ok": False, "error": "timeout"}
+
+
+def local_folder_path(cfg, name):
+    """Путь localRoot/<name> с защитой от выхода за пределы localRoot."""
+    root = Path(cfg.get("localRoot") or str(HOME / "YandexDisk")).expanduser().resolve()
+    target = (root / str(name).strip("/")).resolve()
+    if target == root:
+        return None
+    try:
+        target.relative_to(root)
+    except ValueError:
+        return None
+    return target
+
+
+def slugify_folder(name):
+    slug = re.sub(r"[^\w.\-]+", "_", name.replace("/", "__"), flags=re.UNICODE)[:60]
+    digest = hashlib.sha1(name.encode("utf-8")).hexdigest()[:8]
+    return f"{slug}-{digest}"
+
+
+def clear_folder_state(name):
+    """Удаляет bisync-состояние папки, чтобы повторное включение началось заново."""
+    slug = slugify_folder(name)
+    shutil.rmtree(STATE / "bisync" / slug, ignore_errors=True)
+    for suffix in (".done", ".hold"):
+        try:
+            (STATE / "first-run" / f"{slug}{suffix}").unlink()
+        except OSError:
+            pass
+
+
+def cmd_folder_local_state(name):
+    if not name:
+        return {"ok": False, "error": "не указано имя папки"}
+    cfg = load_config()
+    target = local_folder_path(cfg, name)
+    if target is None:
+        return {"ok": False, "error": "недопустимый путь"}
+    exists = target.exists()
+    has_content = False
+    if exists and target.is_dir():
+        try:
+            has_content = any(target.iterdir())
+        except OSError:
+            has_content = False
+    return {"ok": True, "exists": exists, "hasContent": bool(has_content),
+            "path": str(target)}
+
+
+def cmd_set_folder(name, mode):
+    if not name:
+        return {"ok": False, "error": "не указано имя папки"}
+    cfg = load_config()
+    folders = [f for f in (cfg.get("folders") or []) if f != name]
+    if mode == "on":
+        folders.append(name)
+    folders = normalize_folders(folders)
+    cfg["folders"] = folders
+    write_json(CONFIG, cfg)
+
+    deleted = False
+    if mode == "off-delete":
+        target = local_folder_path(cfg, name)
+        if target is not None and target.is_dir():
+            try:
+                shutil.rmtree(target)
+                deleted = True
+            except OSError as exc:
+                notify("Яндекс.Диск", f"Не удалось удалить «{name}»: {exc}")
+        if deleted:
+            notify("Яндекс.Диск", f"Папка «{name}» удалена локально и отключена от синхронизации.")
+        else:
+            notify("Яндекс.Диск", f"Папка «{name}» отключена от синхронизации.")
+    else:
+        notify("Яндекс.Диск",
+               f"Папки обновлены: {len(folders)}. Изменения применятся со следующего прохода.")
+
+    if mode != "on":
+        clear_folder_state(name)
+    wake_daemon()
+    return {"ok": True, "folders": folders, "deleted": deleted}
+
+
+def cmd_cloud_folders():
+    """Быстро отдаёт кэш облачных папок (без обращения к сети)."""
+    folders = read_json(CLOUD_CACHE, [])
+    if not isinstance(folders, list):
+        folders = []
+    folders = [str(item) for item in folders if str(item).strip()]
+    return {"ok": True, "cached": bool(folders), "folders": folders}
+
+
+def cmd_refresh_folders():
+    cfg = load_config()
+    remote = cfg.get("remote") or "yandex"
+    root = (cfg.get("remoteRoot") or "").strip("/")
+    target = f"{remote}:{root}" if root else f"{remote}:"
+    cmd = [platform.find_rclone()]
+    if RCLONE_CONF.exists():
+        cmd += ["--config", str(RCLONE_CONF)]
+    cmd += ["lsf", target, "--dirs-only", "--recursive", "--max-depth", "6"]
+    for pattern in cfg.get("excludes") or []:
+        cmd += ["--exclude", str(pattern)]
+    try:
+        res = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=300)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"ok": False, "error": str(exc), "folders": []}
+    if res.returncode != 0:
+        err = (res.stderr or "").strip().splitlines()
+        return {"ok": False, "error": err[-1] if err else "нет связи с облаком", "folders": []}
+    folders = sorted({line.rstrip("/") for line in res.stdout.splitlines() if line.strip()})
+    write_json(CLOUD_CACHE, folders)
+    return {"ok": True, "folders": folders}
+
+
+def cmd_list_subfolders(path=""):
+    """Прямые подпапки одной папки (для ленивого раскрытия дерева в плазмоиде)."""
+    cfg = load_config()
+    remote = cfg.get("remote") or "yandex"
+    root = (cfg.get("remoteRoot") or "").strip("/")
+    path = str(path).strip("/")
+    prefix = "/".join(part for part in (root, path) if part)
+    target = f"{remote}:{prefix}" if prefix else f"{remote}:"
+    cmd = [platform.find_rclone()]
+    if RCLONE_CONF.exists():
+        cmd += ["--config", str(RCLONE_CONF)]
+    cmd += ["lsf", target, "--dirs-only", "--max-depth", "1"]
+    for pattern in cfg.get("excludes") or []:
+        cmd += ["--exclude", str(pattern)]
+    try:
+        res = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"ok": False, "error": str(exc), "folders": []}
+    if res.returncode != 0:
+        err = (res.stderr or "").strip().splitlines()
+        return {"ok": False, "error": err[-1] if err else "нет связи с облаком", "folders": []}
+    names = sorted({line.rstrip("/").strip() for line in res.stdout.splitlines() if line.strip()})
+    folders = [f"{path}/{name}" if path else name for name in names]
+    return {"ok": True, "folders": folders}
+
+
+def cmd_resync():
+    FLAGS.mkdir(parents=True, exist_ok=True)
+    (FLAGS / "resync").write_text(json.dumps("all"), encoding="utf-8")
+    for name in ("pause", "now"):
+        (FLAGS / name).unlink(missing_ok=True)
+    systemctl("start", SERVICE)
+    (FLAGS / "now").write_text("1", encoding="utf-8")
+    notify("Яндекс.Диск", "Запущена полная пересинхронизация всех папок.")
+    return {"ok": True}
+
+
+def cmd_retry_skipped():
+    # Полный сброс списка опасен: файлы, которые облако отдаёт с ошибкой 500
+    # («failed to open source object»), при повторной попытке вешают проход
+    # на минуты. Такие записи оставляем, остальные очищаем.
+    data = read_json(SKIP, {})
+    hard_markers = ("500", "failed to open source object", "async operation")
+    kept = {}
+    if isinstance(data, dict):
+        for folder, entries in data.items():
+            if not isinstance(entries, list):
+                continue
+            hard = [e for e in entries
+                    if isinstance(e, dict)
+                    and any(m in str(e.get("lastError") or "").lower()
+                            for m in hard_markers)]
+            if hard:
+                kept[folder] = hard
+    write_json(SKIP, kept)
+    wake_daemon()
+    if kept:
+        notify("Яндекс.Диск", "Список пропущенных очищен; битые объекты в облаке оставлены в исключениях.")
+    else:
+        notify("Яндекс.Диск", "Список пропущенных очищен, файлы будут проверены заново.")
+    return {"ok": True}
+
+
+def cmd_open_folder():
+    cfg = load_config()
+    folder = Path(cfg.get("localRoot") or (HOME / "YandexDisk")).expanduser()
+    folder.mkdir(parents=True, exist_ok=True)
+    return {"ok": open_path(folder)}
+
+
+def cmd_open_log():
+    LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    LOG_PATH.touch(exist_ok=True)
+    return {"ok": open_path(LOG_PATH)}
+
+
+def cmd_open_web():
+    return {"ok": open_path("https://disk.yandex.ru/client/disk")}
+
+
+def cmd_settings():
+    if not TRAY.exists():
+        return {"ok": False, "error": "yandex-rclone-tray не найден"}
+    try:
+        platform.popen_script("yandex-rclone-tray", "--settings",
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              start_new_session=True)
+        return {"ok": True}
+    except OSError as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def cmd_get_config():
+    cfg = default_config()
+    cfg.update(load_config())
+    cfg["folders"] = normalize_folders(cfg.get("folders") or [])
+    links = cfg.get("links") if isinstance(cfg.get("links"), dict) else {}
+    cfg["links"] = {**LINK_DEFAULTS,
+                    **{k: v for k, v in links.items() if k in LINK_DEFAULTS}}
+    notify_cfg = cfg.get("notify") if isinstance(cfg.get("notify"), dict) else {}
+    cfg["notify"] = {**default_config()["notify"], **notify_cfg}
+    available, link_remote, link_type = link_capability(cfg)
+    return {
+        "ok": True,
+        "config": cfg,
+        "serviceEnabled": service_enabled(),
+        "rclone": rclone_version(),
+        "configPath": str(CONFIG),
+        "logPath": str(LOG_PATH),
+        "linksAvailable": available,
+        "linksRemote": link_remote,
+        "linksRemoteType": link_type,
+    }
+
+
+def cmd_set_config(payload):
+    try:
+        values = json.loads(payload)
+    except (TypeError, ValueError) as exc:
+        return {"ok": False, "error": f"некорректный JSON: {exc}"}
+    if not isinstance(values, dict):
+        return {"ok": False, "error": "ожидался JSON-объект"}
+    if "localRoot" in values and not str(values.get("localRoot") or "").strip():
+        values.pop("localRoot")
+    if isinstance(values.get("folders"), list):
+        values["folders"] = normalize_folders(values["folders"])
+
+    old = load_config()
+    if isinstance(values.get("links"), dict):
+        base = old.get("links") if isinstance(old.get("links"), dict) else {}
+        merged = {**LINK_DEFAULTS,
+                  **{k: v for k, v in base.items() if k in LINK_DEFAULTS},
+                  **{k: v for k, v in values["links"].items() if k in LINK_DEFAULTS}}
+        values = dict(values)
+        values["links"] = merged
+    changed_root = ("localRoot" in values
+                    and values.get("localRoot") != old.get("localRoot"))
+    old_excludes = old.get("excludes") if isinstance(old.get("excludes"), list) else []
+    new_excludes = values.get("excludes", old_excludes)
+    changed_excludes = new_excludes != old_excludes
+
+    cfg = dict(old)
+    cfg.update(values)
+    if isinstance(cfg.get("folders"), list):
+        cfg["folders"] = normalize_folders(cfg["folders"])
+    if isinstance(cfg.get("links"), dict):
+        links = {k: v for k, v in cfg["links"].items() if k in LINK_DEFAULTS}
+        cfg["links"] = {**LINK_DEFAULTS, **links}
+    write_json(CONFIG, cfg)
+    try:
+        CONFIG.chmod(0o600)
+    except OSError:
+        pass
+
+    if isinstance(values.get("links"), dict):
+        want_enabled = bool(values["links"].get("enabled", True))
+        current = (platform.windows_context_menu_status() if platform.IS_WINDOWS
+                   else SERVICEMENU_FILE.exists())
+        if want_enabled != current:
+            _apply_link_menu(want_enabled)
+
+    if changed_root:
+        # листинги bisync привязаны к путям — при смене каталога начинаем заново
+        for path in (STATE / "bisync").glob("*"):
+            shutil.rmtree(path, ignore_errors=True)
+        for path in (STATE / "first-run").glob("*.done"):
+            path.unlink(missing_ok=True)
+
+    resync = changed_root or changed_excludes
+    if resync:
+        FLAGS.mkdir(parents=True, exist_ok=True)
+        (FLAGS / "resync").write_text(json.dumps("all"), encoding="utf-8")
+
+    wake_daemon()
+    return {"ok": True, "resync": resync, "config": cfg}
+
+
+def _apply_link_menu(enabled):
+    """Ставит/убирает файл сервисного меню и обновляет кэш KService."""
+    if platform.IS_WINDOWS:
+        ok, err = platform.windows_context_menu(enabled)
+        if not ok:
+            return {"ok": False, "error": err}
+        return {"ok": True, "enabled": enabled}
+    SERVICEMENU_DIR.mkdir(parents=True, exist_ok=True)
+    SERVICEMENU_STORE.mkdir(parents=True, exist_ok=True)
+    store = SERVICEMENU_STORE / SERVICEMENU_FILE.name
+    if enabled:
+        if not SERVICEMENU_FILE.exists():
+            if store.exists():
+                shutil.copy2(store, SERVICEMENU_FILE)
+                try:
+                    store.unlink()
+                except OSError:
+                    pass
+            else:
+                return {"ok": False,
+                        "error": "файл меню не найден — переустановите программу"}
+        try:
+            # KIO разрешает запуск сервисного меню только для исполняемого файла
+            SERVICEMENU_FILE.chmod(0o755)
+        except OSError:
+            pass
+    else:
+        if SERVICEMENU_FILE.exists():
+            shutil.move(str(SERVICEMENU_FILE), str(store))
+    for name in ("kbuildsycoca6", "kbuildsycoca5"):
+        if shutil.which(name):
+            try:
+                subprocess.run([name, "--noincremental"], capture_output=True,
+                               timeout=120, check=False)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            break
+    return {"ok": True, "enabled": enabled}
+
+
+def link_capability(cfg=None):
+    """Может ли текущее подключение создавать публичные ссылки."""
+    cfg = cfg if isinstance(cfg, dict) else load_config()
+    links = cfg.get("links") if isinstance(cfg.get("links"), dict) else {}
+    links = {**LINK_DEFAULTS,
+             **{k: v for k, v in links.items() if k in LINK_DEFAULTS}}
+    preferred = (str(links.get("remote") or "").strip(":")
+                 or str(cfg.get("remote") or "yandex").strip(":") or "yandex")
+    types = {}
+    try:
+        res = subprocess.run([platform.find_rclone(), "config", "dump"],
+                             capture_output=True, encoding="utf-8", errors="replace", timeout=20)
+        if res.returncode == 0:
+            data = json.loads(res.stdout or "{}")
+            if isinstance(data, dict):
+                types = {name: str(value.get("type") or "")
+                         for name, value in data.items() if isinstance(value, dict)}
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        types = {}
+    if not types:
+        return True, preferred, ""
+    if types.get(preferred) == "yandex":
+        return True, preferred, "yandex"
+    for name, kind in sorted(types.items()):
+        if kind == "yandex":
+            return True, name, "yandex"
+    return False, preferred, types.get(preferred, "")
+
+
+def cmd_link_menu(mode):
+    """Включает/выключает пункт «Яндекс.Диск» в контекстном меню Dolphin."""
+    if mode not in ("on", "off", "status"):
+        return {"ok": False, "error": "ожидалось on|off|status"}
+    if mode == "status":
+        if platform.IS_WINDOWS:
+            return {"ok": True, "enabled": platform.windows_context_menu_status()}
+        return {"ok": True, "enabled": SERVICEMENU_FILE.exists()}
+
+    enabled = mode == "on"
+    result = _apply_link_menu(enabled)
+    if not result.get("ok"):
+        return result
+
+    cfg = load_config()
+    links = cfg.get("links") if isinstance(cfg.get("links"), dict) else {}
+    links = {**LINK_DEFAULTS, **{k: v for k, v in links.items() if k in LINK_DEFAULTS}}
+    links["enabled"] = enabled
+    cfg["links"] = links
+    write_json(CONFIG, cfg)
+    try:
+        CONFIG.chmod(0o600)
+    except OSError:
+        pass
+    return result
+
+
+def cmd_pick_folder(start):
+    start = str(Path(start).expanduser()) if start else str(HOME)
+    if platform.IS_WINDOWS:
+        chosen = platform.win_folder_dialog("Локальная папка синхронизации", start)
+        if not chosen:
+            return {"ok": False, "cancelled": True}
+        return {"ok": True, "path": chosen}
+    if shutil.which("kdialog"):
+        cmd = ["kdialog", "--title", "Локальная папка синхронизации",
+               "--getexistingdirectory", start]
+    elif shutil.which("zenity"):
+        cmd = ["zenity", "--file-selection", "--directory",
+               "--title=Локальная папка синхронизации", f"--filename={start}/"]
+    else:
+        return {"ok": False, "error": "нет kdialog/zenity"}
+    try:
+        res = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=600)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"ok": False, "error": str(exc)}
+    path = (res.stdout or "").strip()
+    if res.returncode != 0 or not path:
+        return {"ok": False, "cancelled": True}
+    return {"ok": True, "path": path}
+
+
+def cmd_autostart(mode):
+    global _ENABLED_CACHE
+    if mode == "on":
+        systemctl("enable", SERVICE)
+    elif mode == "off":
+        systemctl("disable", SERVICE)
+    else:
+        return {"ok": False, "error": "ожидалось on|off"}
+    _ENABLED_CACHE = (0.0, False)
+    return {"ok": True, "enabled": service_enabled()}
+
+
+def _detached(command, argument):
+    """Запускает команду отдельным процессом, переживающим закрытие QML-страницы."""
+    try:
+        platform.popen_script("yandex-rclone-control", command, argument,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              start_new_session=True)
+        return {"ok": True, "detached": True}
+    except OSError as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def cmd_set_config_bg(payload):
+    return _detached("set-config", payload)
+
+
+def cmd_autostart_bg(mode):
+    return _detached("autostart", mode)
+
+
+def cmd_restart():
+    systemctl("restart", SERVICE)
+    notify("Яндекс.Диск", "Служба перезапущена.")
+    return {"ok": True}
+
+
+def plasma_script(script):
+    """Выполняет JS в plasmashell и возвращает вывод (best-effort)."""
+    for cmd in (["busctl", "--user", "call", "org.kde.plasmashell", "/PlasmaShell",
+                 "org.kde.PlasmaShell", "evaluateScript", "s", script],
+                ["qdbus6", "org.kde.plasmashell", "/PlasmaShell",
+                 "org.kde.PlasmaShell.evaluateScript", script],
+                ["qdbus", "org.kde.plasmashell", "/PlasmaShell",
+                 "org.kde.PlasmaShell.evaluateScript", script]):
+        if shutil.which(cmd[0]) is None:
+            continue
+        try:
+            res = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=20)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if res.returncode == 0:
+            return True, (res.stdout or "").strip()
+        return False, (res.stderr or res.stdout or "").strip()
+    return False, "plasmashell недоступен"
+
+
+def cmd_add_to_panel():
+    if platform.IS_WINDOWS:
+        return {"ok": True, "output": "нет панели Plasma на Windows"}
+    script = (
+        # Сначала считаем уже добавленные виджеты во ВСЕХ панелях,
+        # иначе при нескольких панелях можно добавить второй экземпляр.
+        "var added = 0; var exists = 0;"
+        "for (var i = 0; i < panelIds.length; i++) {"
+        "  var p = panelById(panelIds[i]);"
+        "  if (!p) continue;"
+        "  for (var j = 0; j < p.widgetIds.length; j++) {"
+        "    var w = p.widgetById(p.widgetIds[j]);"
+        "    if (w && w.type === '" + PLASMOID_ID + "') { exists++; }"
+        "  }"
+        "}"
+        "if (exists === 0) {"
+        "  for (var k = 0; k < panelIds.length; k++) {"
+        "    var q = panelById(panelIds[k]);"
+        "    if (!q) continue;"
+        "    var nw = q.addWidget('" + PLASMOID_ID + "');"
+        "    if (nw) { added++; break; }"
+        "  }"
+        "}"
+        "print('added=' + added + ' exists=' + exists);"
+    )
+    ok, out = plasma_script(script)
+    return {"ok": ok, "output": out}
+
+
+def cmd_remove_from_panel():
+    if platform.IS_WINDOWS:
+        return {"ok": True, "output": "нет панели Plasma на Windows"}
+    script = (
+        "var removed = 0;"
+        "for (var i = 0; i < panelIds.length; i++) {"
+        "  var p = panelById(panelIds[i]);"
+        "  if (!p) continue;"
+        "  var ids = p.widgetIds.slice();"
+        "  for (var j = 0; j < ids.length; j++) {"
+        "    var w = p.widgetById(ids[j]);"
+        "    if (w && w.type === '" + PLASMOID_ID + "') { w.remove(); removed++; }"
+        "  }"
+        "}"
+        "print('removed=' + removed);"
+    )
+    ok, out = plasma_script(script)
+    return {"ok": ok, "output": out}
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0
+    command = argv[0]
+    try:
+        if command == "status":
+            result = collect_status(brief=(len(argv) > 1 and argv[1] == "--brief"))
+        elif command == "sync":
+            result = cmd_sync()
+        elif command == "pause":
+            result = cmd_pause()
+        elif command == "resume":
+            result = cmd_resume()
+        elif command == "start":
+            result = cmd_start()
+        elif command == "stop":
+            result = cmd_stop()
+        elif command == "handoff":
+            result = cmd_handoff()
+        elif command == "watch-handoff":
+            result = cmd_watch_handoff()
+        elif command == "set-folder":
+            result = cmd_set_folder(argv[1] if len(argv) > 1 else "",
+                                    argv[2] if len(argv) > 2 else "on")
+        elif command == "folder-local-state":
+            result = cmd_folder_local_state(argv[1] if len(argv) > 1 else "")
+        elif command == "refresh-folders":
+            result = cmd_refresh_folders()
+        elif command == "cloud-folders":
+            result = cmd_cloud_folders()
+        elif command == "list-subfolders":
+            result = cmd_list_subfolders(argv[1] if len(argv) > 1 else "")
+        elif command == "resync":
+            result = cmd_resync()
+        elif command == "retry-skipped":
+            result = cmd_retry_skipped()
+        elif command == "open-folder":
+            result = cmd_open_folder()
+        elif command == "open-log":
+            result = cmd_open_log()
+        elif command == "open-web":
+            result = cmd_open_web()
+        elif command == "settings":
+            result = cmd_settings()
+        elif command == "get-config":
+            result = cmd_get_config()
+        elif command == "set-config":
+            result = cmd_set_config(argv[1] if len(argv) > 1 else "{}")
+        elif command == "set-config-bg":
+            result = cmd_set_config_bg(argv[1] if len(argv) > 1 else "{}")
+        elif command == "pick-folder":
+            result = cmd_pick_folder(argv[1] if len(argv) > 1 else "")
+        elif command == "link-menu":
+            result = cmd_link_menu(argv[1] if len(argv) > 1 else "status")
+        elif command == "autostart":
+            result = cmd_autostart(argv[1] if len(argv) > 1 else "on")
+        elif command == "autostart-bg":
+            result = cmd_autostart_bg(argv[1] if len(argv) > 1 else "on")
+        elif command == "restart":
+            result = cmd_restart()
+        elif command == "add-to-panel":
+            result = cmd_add_to_panel()
+        elif command == "remove-from-panel":
+            result = cmd_remove_from_panel()
+        else:
+            result = {"ok": False, "error": f"неизвестная команда: {command}"}
+    except Exception as exc:  # noqa: BLE001
+        result = {"ok": False, "error": str(exc)}
+    print(json.dumps(result, ensure_ascii=False))
+    return 0 if result.get("ok") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

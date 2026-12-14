@@ -1,0 +1,14 @@
+[package]
+name = "yandex-rclone-installer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "yandex-rclone-installer"
+path = "src/main.rs"
+
+[dependencies]
+yandex-rclone-core = { path = "../core" }
+anyhow.workspace = true
+serde_json.workspace = true

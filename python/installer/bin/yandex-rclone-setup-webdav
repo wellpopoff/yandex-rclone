@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Настройка WebDAV-доступа rclone к Яндекс.Диску через пароль приложения.
+
+Пароль вводится в диалоге и сразу пишется в rclone.conf (obscured),
+в чат и логи не попадает. Логин не зашит в скрипт — спрашивается при запуске.
+
+Используется как резервный способ доступа, если OAuth-приложение недоступно.
+WebDAV не отдаёт хэши и не сохраняет время изменения, поэтому конфликты
+разрешаются только по размеру — для повседневной работы лучше REST API.
+"""
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import yandex_rclone_platform as platform
+
+REMOTE = "yandex"
+URL = "https://webdav.yandex.ru"
+PAGE = "https://id.yandex.ru/security/app-passwords"
+
+
+def find_rclone():
+    return platform.find_rclone()
+
+
+RCLONE = find_rclone()
+
+
+def have(program):
+    return shutil.which(program) is not None
+
+
+def ask_zenity():
+    text = (
+        "Создайте пароль приложения для «Файлов» (WebDAV):\n"
+        f"{PAGE}\n\n"
+        "Введите логин Яндекс ID и созданный пароль.\n"
+        "Пароль сохранится только в ~/.config/rclone/rclone.conf."
+    )
+    proc = subprocess.run(
+        ["zenity", "--forms", "--title=Яндекс.Диск — доступ по WebDAV",
+         f"--text={text}",
+         "--add-entry=Логин Яндекс ID",
+         "--add-password=Пароль приложения",
+         "--separator=|", "--width=540"],
+        capture_output=True, text=True,
+    )
+    if proc.returncode != 0 or "|" not in proc.stdout:
+        return None
+    login, password = (part.strip() for part in proc.stdout.strip().split("|", 1))
+    return (login, password) if login and password else None
+
+
+def ask_kdialog():
+    text = (
+        "Создайте пароль приложения для «Файлов» (WebDAV):\n"
+        f"{PAGE}\n\n"
+        "Логин — это имя аккаунта Яндекс ID."
+    )
+    login = subprocess.run(
+        ["kdialog", "--title=Яндекс.Диск — доступ по WebDAV", "--inputbox", text],
+        capture_output=True, text=True)
+    if login.returncode != 0 or not login.stdout.strip():
+        return None
+    password = subprocess.run(
+        ["kdialog", "--title=Пароль приложения", "--password",
+         "Введите пароль приложения для «Файлов» (WebDAV)"],
+        capture_output=True, text=True)
+    if password.returncode != 0 or not password.stdout.strip():
+        return None
+    return login.stdout.strip(), password.stdout.strip()
+
+
+def ask_terminal():
+    print("Создайте пароль приложения: " + PAGE)
+    login = input("Логин Яндекс ID: ").strip()
+    if not login:
+        return None
+    import getpass
+    password = getpass.getpass("Пароль приложения: ").strip()
+    return (login, password) if password else None
+
+
+def is_kde():
+    env = os.environ
+    desktop = (env.get("XDG_CURRENT_DESKTOP", "") + " " + env.get("DESKTOP_SESSION", "")).lower()
+    return ("kde" in desktop or "plasma" in desktop
+            or bool(env.get("KDE_FULL_SESSION") or env.get("KDE_SESSION_VERSION")))
+
+
+def ask_osascript():
+    if not platform.IS_MACOS:
+        return None
+    login = platform.ask_text(
+        "Яндекс.Диск — доступ по WebDAV",
+        f"Создайте пароль приложения для «Файлов» (WebDAV):\n{PAGE}\n\n"
+        "Логин — это имя аккаунта Яндекс ID.")
+    if not login:
+        return None
+    password = platform.ask_text(
+        "Пароль приложения", "Введите пароль приложения для «Файлов» (WebDAV):",
+        hidden=True)
+    if not password:
+        return None
+    return login, password
+
+
+def ask_credentials():
+    if platform.IS_MACOS:
+        result = ask_osascript()
+        return result or ask_terminal()
+    if is_kde():
+        order = (("kdialog", ask_kdialog), ("zenity", ask_zenity))
+    else:
+        order = (("zenity", ask_zenity), ("kdialog", ask_kdialog))
+    for program, dialog in order:
+        if have(program):
+            result = dialog()
+            if result:
+                return result
+    return ask_terminal()
+
+
+def main():
+    creds = ask_credentials()
+    if not creds:
+        print("отменено")
+        return 1
+    login, password = creds
+
+    obscured = subprocess.run(
+        [RCLONE, "obscure", password],
+        capture_output=True, text=True, check=True,
+    ).stdout.strip()
+
+    subprocess.run(
+        [RCLONE, "config", "create", REMOTE, "webdav",
+         f"url={URL}", "vendor=other",
+         f"user={login}", f"pass={obscured}",
+         "--non-interactive"],
+        capture_output=True, text=True, check=True,
+    )
+    conf = platform.rclone_config()
+    try:
+        conf.chmod(0o600)
+    except OSError:
+        pass
+
+    test = subprocess.run(
+        [RCLONE, "lsf", f"{REMOTE}:", "--dirs-only", "--max-depth", "1"],
+        capture_output=True, text=True,
+    )
+    if test.returncode != 0:
+        err = (test.stderr or "").strip().splitlines()
+        print("ошибка проверки: " + (err[-1] if err else "неизвестно"))
+        return 2
+    dirs = [line.rstrip("/") for line in test.stdout.splitlines() if line.strip()]
+    print(f"ok, папок в облаке: {len(dirs)}")
+    for name in dirs:
+        print("  " + name)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

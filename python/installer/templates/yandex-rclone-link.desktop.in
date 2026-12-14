@@ -1,0 +1,29 @@
+[Desktop Entry]
+Name=Яндекс.Диск
+Name[ru]=Яндекс.Диск
+Actions=copy;open;unlink;
+Type=Service
+MimeType=all/allfiles;inode/directory;
+X-KDE-ServiceTypes=KonqPopupMenu/Plugin
+X-KDE-Protocols=file
+X-KDE-Submenu=Яндекс.Диск
+X-KDE-MaxNumberOfUrls=20
+Icon=folder-cloud
+
+[Desktop Action copy]
+Name=Скопировать ссылку
+Name[ru]=Скопировать ссылку
+Icon=insert-link
+Exec=/bin/sh @PREFIX@/.local/bin/yandex-rclone-menu --copy %F
+
+[Desktop Action open]
+Name=Открыть ссылку в браузере
+Name[ru]=Открыть ссылку в браузере
+Icon=internet-web-browser
+Exec=/bin/sh @PREFIX@/.local/bin/yandex-rclone-menu --open %F
+
+[Desktop Action unlink]
+Name=Отменить публикацию
+Name[ru]=Отменить публикацию
+Icon=edit-delete
+Exec=/bin/sh @PREFIX@/.local/bin/yandex-rclone-menu --unlink %F

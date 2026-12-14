@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Яндекс.Диск
+GenericName=Облачное хранилище
+Comment=Синхронизация папок с Яндекс.Диском (rclone)
+Exec=@PYTHON@ @PREFIX@/.local/bin/yandex-rclone-control settings
+Icon=@PREFIX@/.local/share/icons/hicolor/scalable/apps/yandex-rclone.svg
+Terminal=false
+Categories=Network;FileTransfer;
+Keywords=yandex;disk;cloud;облако;синхронизация;rclone;
+StartupNotify=true

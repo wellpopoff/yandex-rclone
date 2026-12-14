@@ -1,0 +1,30 @@
+#!/bin/sh
+# Обёртка для контекстного меню Dolphin.
+#
+# Запускается как `/bin/sh yandex-rclone-menu --copy <файлы>`: shell читает
+# этот файл, поэтому не важны бит исполнения, shebang и noexec на каталоге.
+# Путь к yandex-rclone-link вычисляется от самого скрипта, а не задаётся
+# жёстко: установщик кладёт оба файла рядом в ~/.local/bin.
+# Перед запуском пишет маркер MENU в журнал — по нему видно, что Dolphin
+# действительно вызвал действие.
+
+LOG="${XDG_STATE_HOME:-$HOME/.local/state}/yandex-rclone/logs/link.log"
+if [ "$(uname -s 2>/dev/null)" = "Darwin" ]; then
+    LOG="$HOME/Library/Application Support/yandex-rclone/state/logs/link.log"
+fi
+mkdir -p "$(dirname "$LOG")" 2>/dev/null || true
+printf '%s MENU %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG" 2>/dev/null || true
+
+DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+PY="/usr/bin/python3"
+[ -n "$PY" ] && [ -x "$PY" ] || PY="$(command -v python3 2>/dev/null || echo python3)"
+
+# yandex-rclone-link бывает Python-скриптом (исходная сборка) или ELF-бинарём
+# (Rust-сборка). Через python3 запускаем только python-shebang, остальное — напрямую.
+if [ "$(head -c 2 "$DIR/yandex-rclone-link" 2>/dev/null)" = "#!" ]; then
+    first_line="$(head -n 1 "$DIR/yandex-rclone-link" 2>/dev/null)"
+    case "$first_line" in
+        *python*) exec "$PY" "$DIR/yandex-rclone-link" "$@" ;;
+    esac
+fi
+exec "$DIR/yandex-rclone-link" "$@"

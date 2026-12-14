@@ -1,0 +1,21 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "KPlugin": {
+        "Id": "org.yandex.rclone",
+        "Name": "Яндекс.Диск (rclone)",
+        "Name[ru]": "Яндекс.Диск (rclone)",
+        "Description": "Индикатор и управление синхронизацией Яндекс.Диска через rclone",
+        "Description[ru]": "Индикатор и управление синхронизацией Яндекс.Диска через rclone",
+        "Icon": "folder-cloud",
+        "Category": "Network",
+        "License": "GPL-2.0+",
+        "Version": "2.0.8",
+        "Authors": [
+            {
+                "Name": "yandex-rclone"
+            }
+        ]
+    },
+    "X-Plasma-API-Minimum-Version": "6.0",
+    "X-Plasma-MainScript": "ui/main.qml"
+}

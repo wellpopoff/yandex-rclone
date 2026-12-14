@@ -1,0 +1,59 @@
+name: Баг
+description: Сообщить об ошибке
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Спасибо за отчёт. Укажите версию, ОС и шаги воспроизведения.
+  - type: input
+    id: version
+    attributes:
+      label: Версия
+      description: Ветка (Python/Rust) и версия из VERSION
+      placeholder: "2.0.1, Python"
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: ОС
+      options:
+        - Linux (KDE Plasma)
+        - Linux (другая среда)
+        - Windows
+        - macOS
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Шаги воспроизведения
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Ожидаемое поведение
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Журнал / вывод
+      description: |
+        Приложите `logs/sync.log`, `status.json` или вывод `control status`.
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Проверки
+      options:
+        - label: Я проверил, что это не дубликат существующего issue
+          required: true
+        - label: Я убрал из логов токены и персональные данные
+          required: true

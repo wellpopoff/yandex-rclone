@@ -1,0 +1,114 @@
+# Яндекс.Диск через rclone
+
+Неофициальный клиент Яндекс.Диска для Linux, Windows и macOS: выборочная
+двусторонняя синхронизация папок через `rclone bisync`, индикатор в трее/панели
+KDE, мастер установки, публичные ссылки и пункт контекстного меню.
+
+> Проект не связан с ООО «Яндекс». `rclone` не входит в репозиторий — сборка
+> скачивает его с rclone.org (или вы кладёте `rclone` рядом с бинарями).
+
+## Возможности
+
+- двусторонняя синхронизация выбранных папок (`rclone bisync`);
+- дерево папок облака с трёхсостоятельными чекбоксами, ленивой загрузкой и поиском;
+- трей: Windows (`pystray`), Linux (SNI/AppIndicator), виджет KDE Plasma 6;
+- быстрый статус (`control status --brief`), журнал, пауза/возобновление;
+- защита от массовых удалений (`maxDelete`, `maxDeleteSize`);
+- порог «пропущенных» файлов (`skipAfterFailures`), обход недопустимых имён NTFS;
+- `deleteEmptyFolders`, watchdog (`maxRunMinutes`/`stallMinutes`);
+- публичные ссылки из контекстного меню (Dolphin / проводник Windows);
+- автозапуск: systemd (Linux), LaunchAgent (macOS), реестр `Run` (Windows);
+- Rust-порт демона и CLI с совместимыми `config.json`/`status.json`.
+
+## Состав репозитория
+
+```
+python/
+  installer/        Linux (engine.sh) + macOS (engine.py): Qt-мастер и сборка
+  plasmoid/         виджет KDE Plasma 6
+installer/
+  windows/          Windows-ветка: Inno Setup, win-диалоги (build.ps1)
+rust/               Rust-workspace: core, sync, control, link, setup, tray,
+                    installer, installer-gui
+scripts/            обёртки сборки и проверок
+docs/               сборка по платформам, архитектура
+packaging/          готовые артефакты (не коммитятся)
+```
+
+## Быстрый старт
+
+### Linux
+
+```sh
+bash scripts/build-linux.sh
+sh packaging/yandex-rclone-install-<версия>.run
+```
+
+Нужны Python 3.10+, PyQt6 (`python3-pyqt6`), `rclone`, systemd. Подробнее —
+[`docs/LINUX-BUILD.md`](docs/LINUX-BUILD.md).
+
+### Windows
+
+```bat
+pip install pyqt6 pystray pillow cairosvg pyinstaller
+powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1
+```
+
+Результат: `python/windows-build/dist/YandexDiskRclone-Setup-<версия>.exe`.
+Нужен Inno Setup 6 (`iscc.exe`) для установщика. Подробнее —
+[`docs/WINDOWS-BUILD.md`](docs/WINDOWS-BUILD.md).
+
+Rust-вариант (`-Rust`) полностью самодостаточен: `rclone.exe` упакован, exe
+собраны со статическим CRT, поэтому VC++ Redistributable на целевой машине
+не нужен — достаточно Windows 10/11.
+
+### macOS
+
+```sh
+bash scripts/build-mac.sh
+# Rust-вариант:
+bash scripts/build-mac.sh --rust
+```
+
+Подробнее — [`docs/MAC-BUILD.md`](docs/MAC-BUILD.md) и
+[`docs/RUST-MACOS-BUILD.md`](docs/RUST-MACOS-BUILD.md).
+
+### Только Rust
+
+```sh
+bash scripts/build-rust.sh        # cargo build --release вне репозитория
+```
+
+Бинари: `$CARGO_TARGET_DIR/release/` (по умолчанию — кэш платформы).
+Rust-демон совместим с Python-версией по файлам состояния; одновременно
+запускать оба демона нельзя. Подробнее — [`rust/README.md`](rust/README.md).
+
+## Проверки
+
+```sh
+bash scripts/check.sh
+```
+
+Скрипт проверяет синтаксис Python и shell, затем `cargo check --workspace`.
+CI делает то же самое на Ubuntu, Windows и macOS (`.github/workflows/ci.yml`).
+
+## Документация
+
+- [Архитектура](docs/ARCHITECTURE.md)
+- [Сборка Linux](docs/LINUX-BUILD.md)
+- [Сборка Windows](docs/WINDOWS-BUILD.md)
+- [Сборка macOS](docs/MAC-BUILD.md)
+- [Rust на macOS](docs/RUST-MACOS-BUILD.md)
+- [Rust-порт](rust/README.md)
+
+## Статус
+
+- Python/Qt-версия: Linux и Windows собраны и проверены; macOS — по инструкции.
+- Rust-порт: все основные компоненты на Linux, Windows и macOS, включая
+  установщик, `control`, `link`, `setup`, трей и Finder Quick Action.
+- Релизные бинарники в git не хранятся: `packaging/` исключён, для публикации
+  используйте GitHub Releases.
+
+## Лицензия
+
+GPL-2.0-or-later. См. [`LICENSE`](LICENSE).

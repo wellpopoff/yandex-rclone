@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  python:
+    name: Python syntax
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Syntax check
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+
+          count = 0
+          for path in Path("python").rglob("*"):
+              if not path.is_file():
+                  continue
+              head = path.read_bytes()[:48]
+              is_python = path.suffix == ".py" or (
+                  path.suffix == ""
+                  and head.startswith(b"#!")
+                  and b"python" in head.split(b"\n")[0]
+              )
+              if is_python:
+                  compile(path.read_text(encoding="utf-8"), str(path), "exec")
+                  count += 1
+          print(f"python: {count} files OK")
+          PY
+
+  shell:
+    name: Shell syntax
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: bash -n
+        run: |
+          for script in \
+            python/installer/engine.sh \
+            python/installer/loader.sh \
+            python/installer/build-installer.sh \
+            python/installer/build-mac.sh \
+            python/installer/rust-build.sh \
+            rust/packaging/loader.sh \
+            rust/packaging/build-linux-run.sh \
+            rust/packaging/build-mac.sh \
+            scripts/*.sh; do
+            [ -f "$script" ] || continue
+            bash -n "$script"
+          done
+
+  rust:
+    name: Rust (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: cargo fmt
+        run: cargo fmt --all --manifest-path rust/Cargo.toml -- --check
+      - name: cargo check
+        run: cargo check --workspace --manifest-path rust/Cargo.toml

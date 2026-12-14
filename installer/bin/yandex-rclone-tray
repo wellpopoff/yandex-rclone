@@ -1,0 +1,1761 @@
+#!/usr/bin/env python3
+"""yandex-rclone-tray — индикатор синхронизации Яндекс.Диска через rclone.
+
+Читает status.json демона yandex-rclone-sync, показывает состояние в панели
+и позволяет управлять синхронизацией и списком папок без терминала.
+
+Бэкенды индикатора (выбираются автоматически):
+  * sni          — StatusNotifierItem по D-Bus, родной протокол KDE Plasma
+                   (работает в Plasma 5/6, X11 и Wayland, без расширений);
+  * appindicator — AyatanaAppIndicator/AppIndicator3 (GNOME, XFCE, Unity);
+  * statusicon   — Gtk.StatusIcon (старые X11-среды).
+
+На KDE всегда используется sni. Принудительно можно задать переменной
+YANDEX_RCLONE_TRAY_BACKEND=sni|appindicator|statusicon.
+"""
+import fcntl
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+
+from gi.repository import Gio, GLib, Gtk  # noqa: E402
+
+try:
+    gi.require_version("GdkPixbuf", "2.0")
+    from gi.repository import GdkPixbuf  # noqa: E402
+except (ValueError, ImportError):  # без librsvg индикатор всё равно покажется по имени
+    GdkPixbuf = None
+
+AppIndicator = None
+try:
+    gi.require_version("AyatanaAppIndicator3", "0.1")
+    from gi.repository import AyatanaAppIndicator3 as AppIndicator  # noqa: E402,F811
+except (ValueError, ImportError):
+    try:
+        gi.require_version("AppIndicator3", "0.1")
+        from gi.repository import AppIndicator3 as AppIndicator  # noqa: E402,F811
+    except (ValueError, ImportError):
+        AppIndicator = None
+
+HOME = Path.home()
+CONFIG = HOME / ".config/yandex-rclone/config.json"
+STATE = Path.home() / ".local/state/yandex-rclone"
+STATUS = STATE / "status.json"
+FLAGS = STATE / "flags"
+SKIP = STATE / "skip.json"
+ICONS = HOME / ".local/share/yandex-rclone/icons"
+LOCK = STATE / "tray.lock"
+SERVICE = "yandex-rclone-sync.service"
+SERVICEMENU_FILE = HOME / ".local/share/kio/servicemenus/yandex-rclone-link.desktop"
+LINK_DEFAULTS = {
+    "enabled": True,
+    "copyToClipboard": True,
+    "notify": True,
+    "autoUpload": True,
+    "remote": "",
+}
+
+STATE_TEXT = {
+    "idle": "Ожидание изменений",
+    "syncing": "Синхронизация",
+    "paused": "Пауза",
+    "error": "Ошибка",
+    "offline": "Нет связи с облаком",
+    "stopped": "Служба остановлена",
+}
+
+ICON_FOR = {
+    "idle": "yd-idle.svg",
+    "syncing": "yd-sync.svg",
+    "paused": "yd-paused.svg",
+    "error": "yd-error.svg",
+    "offline": "yd-error.svg",
+    "stopped": "yd-paused.svg",
+}
+
+
+def find_rclone():
+    candidates = [HOME / ".local/bin/rclone"]
+    found = shutil.which("rclone")
+    if found:
+        candidates.append(Path(found))
+    candidates += [Path("/usr/local/bin/rclone"), Path("/usr/bin/rclone")]
+    for path in candidates:
+        try:
+            if path.exists():
+                return str(path)
+        except OSError:
+            continue
+    return "rclone"
+
+
+RCLONE = find_rclone()
+
+
+def read_json(path, default):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path, data):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
+def systemctl(*args):
+    try:
+        return subprocess.run(["systemctl", "--user", *args], capture_output=True,
+                              text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def service_active():
+    res = systemctl("is-active", SERVICE)
+    return bool(res and res.stdout.strip() == "active")
+
+
+def service_enabled():
+    res = systemctl("is-enabled", SERVICE)
+    return bool(res and res.stdout.strip() == "enabled")
+
+
+def wake_daemon():
+    """Просит демон синхронизировать сейчас, не убивая текущий проход."""
+    FLAGS.mkdir(parents=True, exist_ok=True)
+    log_tray("пробуждение демона")
+    (FLAGS / "now").write_text("индикатор", encoding="utf-8")
+    if not service_active():
+        systemctl("start", SERVICE)
+
+
+def start_service():
+    systemctl("start", SERVICE)
+
+
+def open_log():
+    log_path = STATE / "logs" / "sync.log"
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.touch(exist_ok=True)
+    except OSError:
+        pass
+    open_path(log_path)
+
+
+def request_resync():
+    FLAGS.mkdir(parents=True, exist_ok=True)
+    (FLAGS / "resync").write_text(json.dumps("all"), encoding="utf-8")
+    for name in ("pause", "now"):
+        (FLAGS / name).unlink(missing_ok=True)
+    start_service()
+    (FLAGS / "now").write_text("1", encoding="utf-8")
+    notify("Яндекс.Диск", "Запущена полная пересинхронизация всех папок.")
+
+
+def log_tray(message):
+    try:
+        path = STATE / "logs" / "tray.log"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(f"{datetime.now().astimezone():%Y-%m-%d %H:%M:%S} {message}\n")
+    except OSError:
+        pass
+
+
+# ---------- уведомления ----------
+
+_NOTIFY_BUS = None
+
+
+def notify(title, body):
+    """Уведомление через родной сервис KDE (org.freedesktop.Notifications).
+
+    Если шина недоступна, используется notify-send.
+    """
+    global _NOTIFY_BUS
+    try:
+        if _NOTIFY_BUS is None:
+            _NOTIFY_BUS = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        _NOTIFY_BUS.call_sync(
+            "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+            "org.freedesktop.Notifications", "Notify",
+            GLib.Variant("(susssasa{sv}i)",
+                         ("Яндекс.Диск", 0, "", title, body, [], {}, 5000)),
+            None, Gio.DBusCallFlags.NONE, 5000, None)
+        return
+    except (GLib.Error, AttributeError):
+        pass
+    try:
+        subprocess.Popen(["notify-send", "-a", "Яндекс.Диск", title, body],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
+
+
+def open_path(target):
+    """Открывает файл/папку/URL родным для среды способом."""
+    for cmd in (["xdg-open", str(target)], ["gio", "open", str(target)]):
+        try:
+            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return
+        except OSError:
+            continue
+    log_tray(f"не удалось открыть {target}")
+
+
+def fmt_bytes(value, suffix="Б"):
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return ""
+    for unit in ("", "К", "М", "Г", "Т"):
+        if abs(value) < 1024 or unit == "Т":
+            return f"{value:.0f} {unit}{suffix}" if unit == "" else f"{value:.1f} {unit}{suffix}"
+        value /= 1024
+    return ""
+
+
+def fmt_eta(seconds):
+    try:
+        seconds = int(seconds)
+    except (TypeError, ValueError):
+        return ""
+    if seconds < 0:
+        return ""
+    if seconds < 60:
+        return f"{seconds} с"
+    if seconds < 3600:
+        return f"{seconds // 60} мин {seconds % 60} с"
+    return f"{seconds // 3600} ч {(seconds % 3600) // 60} мин"
+
+
+def fmt_time(iso):
+    if not iso:
+        return ""
+    try:
+        return datetime.fromisoformat(iso).strftime("%d.%m %H:%M")
+    except ValueError:
+        return iso
+
+
+def fmt_elapsed(iso):
+    if not iso:
+        return ""
+    try:
+        started = datetime.fromisoformat(iso)
+    except ValueError:
+        return ""
+    seconds = int((datetime.now().astimezone() - started).total_seconds())
+    if seconds < 60:
+        return f"{seconds} с"
+    if seconds < 3600:
+        return f"{seconds // 60} мин"
+    return f"{seconds // 3600} ч {(seconds % 3600) // 60} мин"
+
+
+def load_cfg():
+    cfg = read_json(CONFIG, {})
+    return cfg if isinstance(cfg, dict) else {}
+
+
+# ---------- определение среды ----------
+
+def is_kde():
+    env = os.environ
+    de = (env.get("XDG_CURRENT_DESKTOP", "") + " " + env.get("DESKTOP_SESSION", "")).lower()
+    if "kde" in de or "plasma" in de:
+        return True
+    return bool(env.get("KDE_FULL_SESSION") or env.get("KDE_SESSION_VERSION"))
+
+
+def detect_backend():
+    override = os.environ.get("YANDEX_RCLONE_TRAY_BACKEND", "").strip().lower()
+    if override in ("sni", "appindicator", "statusicon"):
+        return override
+    if is_kde():
+        return "sni"
+    if AppIndicator is not None:
+        return "appindicator"
+    return "statusicon"
+
+
+# ---------- общая модель меню ----------
+#
+# Пункты меню описываются нейтральными словарями, чтобы один и тот же набор
+# показывался и в D-Bus-меню Plasma, и в Gtk.Menu:
+#   {"type": "item"|"separator"|"submenu"|"check", "label": str,
+#    "enabled": bool, "checked": bool, "action": callable,
+#    "children": [...]}
+# Для check action вызывается с новым значением (True/False), иначе без аргументов.
+
+def menu_signature(items):
+    def norm(item):
+        data = {key: item.get(key) for key in ("type", "label", "enabled", "checked")}
+        if item.get("type") == "submenu":
+            data["children"] = [norm(child) for child in item.get("children") or []]
+        return data
+    return json.dumps([norm(item) for item in items], ensure_ascii=False, sort_keys=True)
+
+
+def build_gtk_menu(tray, items):
+    menu = Gtk.Menu()
+    for entry in items:
+        kind = entry.get("type")
+        if kind == "separator":
+            item = Gtk.SeparatorMenuItem()
+        elif kind == "submenu":
+            item = Gtk.MenuItem(label=entry.get("label", ""))
+            item.set_submenu(build_gtk_menu(tray, entry.get("children") or []))
+        elif kind == "check":
+            item = Gtk.CheckMenuItem(label=entry.get("label", ""))
+            item.set_active(bool(entry.get("checked")))
+            action = entry.get("action")
+            if action is not None:
+                initial = bool(entry.get("checked"))
+
+                def on_toggle(widget, act=action, start=initial):
+                    if widget.get_active() != start:
+                        act(widget.get_active())
+
+                item.connect("toggled", on_toggle)
+        else:
+            item = Gtk.MenuItem(label=entry.get("label", ""))
+            action = entry.get("action")
+            if action is not None:
+                item.connect("activate", lambda _w, act=action: act())
+        item.set_sensitive(bool(entry.get("enabled", True)))
+        if entry.get("tooltip") and hasattr(item, "set_tooltip_text"):
+            item.set_tooltip_text(str(entry["tooltip"]))
+        menu.append(item)
+    menu.show_all()
+    return menu
+
+
+# ---------- SNI (StatusNotifierItem) для KDE ----------
+
+SNI_XML = """
+<node>
+  <interface name="org.kde.StatusNotifierItem">
+    <property name="Category" type="s" access="read"/>
+    <property name="Id" type="s" access="read"/>
+    <property name="Title" type="s" access="read"/>
+    <property name="Status" type="s" access="read"/>
+    <property name="WindowId" type="i" access="read"/>
+    <property name="IconThemePath" type="s" access="read"/>
+    <property name="Menu" type="o" access="read"/>
+    <property name="ItemIsMenu" type="b" access="read"/>
+    <property name="IconName" type="s" access="read"/>
+    <property name="IconPixmap" type="a(iiay)" access="read"/>
+    <property name="OverlayIconName" type="s" access="read"/>
+    <property name="OverlayIconPixmap" type="a(iiay)" access="read"/>
+    <property name="AttentionIconName" type="s" access="read"/>
+    <property name="AttentionIconPixmap" type="a(iiay)" access="read"/>
+    <property name="AttentionMovieName" type="s" access="read"/>
+    <property name="ToolTip" type="(sa(iiay)ss)" access="read"/>
+    <method name="ProvideXdgActivationToken"><arg name="token" type="s" direction="in"/></method>
+    <method name="ContextMenu"><arg name="x" type="i" direction="in"/><arg name="y" type="i" direction="in"/></method>
+    <method name="Activate"><arg name="x" type="i" direction="in"/><arg name="y" type="i" direction="in"/></method>
+    <method name="SecondaryActivate"><arg name="x" type="i" direction="in"/><arg name="y" type="i" direction="in"/></method>
+    <method name="Scroll"><arg name="delta" type="i" direction="in"/><arg name="orientation" type="s" direction="in"/></method>
+    <signal name="NewTitle"/>
+    <signal name="NewIcon"/>
+    <signal name="NewAttentionIcon"/>
+    <signal name="NewOverlayIcon"/>
+    <signal name="NewMenu"/>
+    <signal name="NewToolTip"/>
+    <signal name="NewStatus"><arg name="status" type="s"/></signal>
+  </interface>
+</node>
+"""
+
+MENU_XML = """
+<node>
+  <interface name="com.canonical.dbusmenu">
+    <property name="Version" type="u" access="read"/>
+    <property name="TextDirection" type="s" access="read"/>
+    <property name="Status" type="s" access="read"/>
+    <property name="IconThemePath" type="as" access="read"/>
+    <method name="GetLayout">
+      <arg name="parentId" type="i" direction="in"/>
+      <arg name="recursionDepth" type="i" direction="in"/>
+      <arg name="propertyNames" type="as" direction="in"/>
+      <arg name="revision" type="u" direction="out"/>
+      <arg name="layout" type="(ia{sv}av)" direction="out"/>
+    </method>
+    <method name="GetGroupProperties">
+      <arg name="ids" type="ai" direction="in"/>
+      <arg name="propertyNames" type="as" direction="in"/>
+      <arg name="properties" type="a(ia{sv})" direction="out"/>
+    </method>
+    <method name="GetProperty">
+      <arg name="id" type="i" direction="in"/>
+      <arg name="name" type="s" direction="in"/>
+      <arg name="value" type="v" direction="out"/>
+    </method>
+    <method name="Event">
+      <arg name="id" type="i" direction="in"/>
+      <arg name="eventId" type="s" direction="in"/>
+      <arg name="data" type="v" direction="in"/>
+      <arg name="timestamp" type="u" direction="in"/>
+    </method>
+    <method name="EventGroup">
+      <arg name="events" type="a(isvu)" direction="in"/>
+      <arg name="idErrors" type="ai" direction="out"/>
+    </method>
+    <method name="AboutToShow">
+      <arg name="id" type="i" direction="in"/>
+      <arg name="needUpdate" type="b" direction="out"/>
+    </method>
+    <method name="AboutToShowGroup">
+      <arg name="ids" type="ai" direction="in"/>
+      <arg name="updatesNeeded" type="ai" direction="out"/>
+      <arg name="idErrors" type="ai" direction="out"/>
+    </method>
+    <signal name="ItemsPropertiesUpdated">
+      <arg name="updatedProps" type="a(ia{sv})"/>
+      <arg name="removedProps" type="a(ias)"/>
+    </signal>
+    <signal name="LayoutUpdated">
+      <arg name="revision" type="u"/>
+      <arg name="parent" type="i"/>
+    </signal>
+  </interface>
+</node>
+"""
+
+_PIXMAP_CACHE = {}
+
+
+def pixbuf_to_argb(pixbuf):
+    width = pixbuf.get_width()
+    height = pixbuf.get_height()
+    stride = pixbuf.get_rowstride()
+    channels = pixbuf.get_n_channels()
+    has_alpha = pixbuf.get_has_alpha()
+    raw = pixbuf.get_pixels()
+    out = bytearray()
+    for row in range(height):
+        start = row * stride
+        line = raw[start:start + width * channels]
+        for col in range(width):
+            idx = col * channels
+            red = line[idx]
+            green = line[idx + 1]
+            blue = line[idx + 2]
+            alpha = line[idx + 3] if has_alpha else 255
+            out += bytes((alpha, red, green, blue))
+    return bytes(out)
+
+
+def load_pixmaps(path):
+    """Готовит IconPixmap (ARGB32) из SVG для разных размеров панели."""
+    key = str(path)
+    if key in _PIXMAP_CACHE:
+        return _PIXMAP_CACHE[key]
+    pixmaps = []
+    if GdkPixbuf is not None:
+        for size in (16, 22, 24, 32, 48):
+            try:
+                pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(key, size, size, True)
+            except (GLib.Error, OSError):
+                continue
+            pixmaps.append((pixbuf.get_width(), pixbuf.get_height(), pixbuf_to_argb(pixbuf)))
+    _PIXMAP_CACHE[key] = pixmaps
+    return pixmaps
+
+
+class SniBackend:
+    """StatusNotifierItem + com.canonical.dbusmenu: родной индикатор KDE."""
+
+    def __init__(self, tray):
+        self.tray = tray
+        self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self.name = f"org.kde.StatusNotifierItem-{os.getpid()}-1"
+        self.title = "Яндекс.Диск"
+        self.tooltip = ("Яндекс.Диск", "")
+        self.status = "Active"
+        self.icon_name = "yd-idle"
+        self.icon_pixmaps = load_pixmaps(ICONS / "yd-idle.svg")
+        self._menu_sig = None
+        self._menu_items = {}
+        self._menu_root = []
+        self._menu_rev = 1
+        self._next_id = 1
+        self._request_name()
+        self._register_objects()
+        self._register_with_watcher()
+        log_tray("индикатор SNI зарегистрирован")
+
+    def _request_name(self):
+        try:
+            res = self.bus.call_sync(
+                "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                "RequestName", GLib.Variant("(su)", (self.name, 0)), None,
+                Gio.DBusCallFlags.NONE, 5000, None)
+            code = res.unpack()[0]
+            if code not in (1, 4):
+                log_tray(f"RequestName вернул код {code}")
+        except GLib.Error as exc:
+            log_tray(f"RequestName: {exc}")
+
+    def _register_objects(self):
+        node = Gio.DBusNodeInfo.new_for_xml(SNI_XML)
+        iface = node.lookup_interface("org.kde.StatusNotifierItem")
+        self.bus.register_object("/StatusNotifierItem", iface,
+                                 self._on_sni_method, self._on_sni_property, None)
+        menu_node = Gio.DBusNodeInfo.new_for_xml(MENU_XML)
+        menu_iface = menu_node.lookup_interface("com.canonical.dbusmenu")
+        self.bus.register_object("/MenuBar", menu_iface,
+                                 self._on_menu_method, self._on_menu_property, None)
+
+    def _register_with_watcher(self):
+        try:
+            self.bus.call_sync(
+                "org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher",
+                "org.kde.StatusNotifierWatcher", "RegisterStatusNotifierItem",
+                GLib.Variant("(s)", (self.name,)), None,
+                Gio.DBusCallFlags.NONE, 5000, None)
+        except GLib.Error as exc:
+            log_tray(f"StatusNotifierWatcher: {exc}")
+
+    # ----- свойства SNI -----
+
+    def _on_sni_property(self, _conn, _sender, _path, _iface, name):
+        if name == "Category":
+            return GLib.Variant("s", "ApplicationStatus")
+        if name == "Id":
+            return GLib.Variant("s", "yandex-rclone-tray")
+        if name == "Title":
+            return GLib.Variant("s", self.title)
+        if name == "Status":
+            return GLib.Variant("s", self.status)
+        if name == "WindowId":
+            return GLib.Variant("i", 0)
+        if name == "IconThemePath":
+            return GLib.Variant("s", str(ICONS))
+        if name == "Menu":
+            return GLib.Variant("o", "/MenuBar")
+        if name == "ItemIsMenu":
+            return GLib.Variant("b", False)
+        if name == "IconName":
+            return GLib.Variant("s", self.icon_name)
+        if name == "IconPixmap":
+            return GLib.Variant("a(iiay)", self.icon_pixmaps)
+        if name == "OverlayIconName":
+            return GLib.Variant("s", "")
+        if name == "OverlayIconPixmap":
+            return GLib.Variant("a(iiay)", [])
+        if name == "AttentionIconName":
+            return GLib.Variant("s", "")
+        if name == "AttentionIconPixmap":
+            return GLib.Variant("a(iiay)", [])
+        if name == "AttentionMovieName":
+            return GLib.Variant("s", "")
+        if name == "ToolTip":
+            return GLib.Variant("(sa(iiay)ss)",
+                                (self.icon_name, self.icon_pixmaps,
+                                 self.tooltip[0], self.tooltip[1]))
+        return None
+
+    def _on_sni_method(self, _conn, _sender, _path, _iface, method, _params, invocation):
+        if method in ("Activate", "SecondaryActivate"):
+            GLib.idle_add(self.tray.on_activate)
+        # ContextMenu и Scroll обрабатывает сама панель Plasma.
+        invocation.return_value(None)
+
+    def _emit(self, signal, param=None):
+        try:
+            self.bus.emit_signal(None, "/StatusNotifierItem",
+                                 "org.kde.StatusNotifierItem", signal, param)
+        except GLib.Error as exc:
+            log_tray(f"emit {signal}: {exc}")
+
+    # ----- свойства DBusMenu -----
+
+    def _on_menu_property(self, _conn, _sender, _path, _iface, name):
+        if name == "Version":
+            return GLib.Variant("u", 3)
+        if name == "TextDirection":
+            return GLib.Variant("s", "ltr")
+        if name == "Status":
+            return GLib.Variant("s", "normal")
+        if name == "IconThemePath":
+            return GLib.Variant("as", [str(ICONS)])
+        return None
+
+    # ----- построение меню -----
+
+    def apply(self, *, icon, title, tooltip, attention, model):
+        self._set_icon(icon)
+        self._set_title(title)
+        self._set_tooltip(tooltip)
+        self._set_status("NeedsAttention" if attention else "Active")
+        self._update_menu(model)
+
+    def _set_icon(self, icon):
+        path = ICONS / icon
+        name = Path(icon).stem
+        if name == self.icon_name and self.icon_pixmaps:
+            return
+        self.icon_name = name
+        self.icon_pixmaps = load_pixmaps(path)
+        self._emit("NewIcon")
+
+    def _set_title(self, title):
+        if title == self.title:
+            return
+        self.title = title
+        self._emit("NewTitle")
+
+    def _set_tooltip(self, tooltip):
+        if tuple(tooltip) == self.tooltip:
+            return
+        self.tooltip = tuple(tooltip)
+        self._emit("NewToolTip")
+
+    def _set_status(self, status):
+        if status == self.status:
+            return
+        self.status = status
+        self._emit("NewStatus", GLib.Variant("(s)", (status,)))
+
+    def _update_menu(self, model):
+        signature = menu_signature(model)
+        if signature == self._menu_sig:
+            return
+        self._menu_sig = signature
+        self._menu_items = {}
+        self._next_id = 1
+        self._menu_root = self._convert(model)
+        self._menu_rev += 1
+        try:
+            self.bus.emit_signal(None, "/MenuBar", "com.canonical.dbusmenu",
+                                 "LayoutUpdated", GLib.Variant("(ui)", (self._menu_rev, 0)))
+        except GLib.Error as exc:
+            log_tray(f"LayoutUpdated: {exc}")
+
+    def _convert(self, items):
+        result = []
+        for source in items:
+            entry = dict(source)
+            entry["_id"] = self._next_id
+            self._next_id += 1
+            if entry.get("type") == "submenu":
+                entry["_children"] = self._convert(entry.get("children") or [])
+            else:
+                entry["_children"] = []
+            self._menu_items[entry["_id"]] = entry
+            result.append(entry)
+        return result
+
+    def _item_props(self, entry):
+        props = {}
+        if entry.get("type") == "separator":
+            props["type"] = GLib.Variant("s", "separator")
+            return props
+        props["label"] = GLib.Variant("s", entry.get("label", ""))
+        props["enabled"] = GLib.Variant("b", bool(entry.get("enabled", True)))
+        props["visible"] = GLib.Variant("b", True)
+        if entry.get("type") == "check":
+            props["toggle-type"] = GLib.Variant("s", "check")
+            props["toggle-state"] = GLib.Variant("i", 1 if entry.get("checked") else 0)
+        if entry.get("type") == "submenu":
+            props["children-display"] = GLib.Variant("s", "submenu")
+        return props
+
+    def _entry_tuple(self, entry, depth):
+        children = []
+        if entry.get("type") == "submenu" and depth != 0:
+            child_depth = depth - 1 if depth > 0 else -1
+            children = [self._layout(child, child_depth) for child in entry["_children"]]
+        return (entry["_id"], self._item_props(entry), children)
+
+    def _layout(self, entry, depth):
+        return GLib.Variant("(ia{sv}av)", self._entry_tuple(entry, depth))
+
+    def _root_tuple(self, depth):
+        children = []
+        if depth != 0:
+            child_depth = depth - 1 if depth > 0 else -1
+            children = [self._layout(child, child_depth) for child in self._menu_root]
+        return (0, {}, children)
+
+    def _on_menu_method(self, _conn, _sender, _path, _iface, method, params, invocation):
+        try:
+            if method == "GetLayout":
+                parent, depth, _names = params.unpack()
+                if parent == 0:
+                    layout = self._root_tuple(depth)
+                else:
+                    entry = self._menu_items.get(parent)
+                    layout = self._entry_tuple(entry, depth) if entry else (parent, {}, [])
+                invocation.return_value(GLib.Variant("(u(ia{sv}av))",
+                                                     (self._menu_rev, layout)))
+            elif method == "GetGroupProperties":
+                ids, _names = params.unpack()
+                rows = []
+                for item_id in ids:
+                    entry = self._menu_items.get(item_id)
+                    if entry is not None:
+                        rows.append((item_id, self._item_props(entry)))
+                invocation.return_value(GLib.Variant("(a(ia{sv}))", (rows,)))
+            elif method == "GetProperty":
+                item_id, name = params.unpack()
+                entry = self._menu_items.get(item_id)
+                value = (self._item_props(entry).get(name, GLib.Variant("s", ""))
+                         if entry is not None else GLib.Variant("s", ""))
+                invocation.return_value(GLib.Variant("(v)", (value,)))
+            elif method == "Event":
+                item_id, event_id, _data, _stamp = params.unpack()
+                if event_id == "clicked":
+                    entry = self._menu_items.get(item_id)
+                    if entry is not None:
+                        self._invoke(entry)
+                invocation.return_value(None)
+            elif method == "EventGroup":
+                invocation.return_value(GLib.Variant("(ai)", ([],)))
+            elif method == "AboutToShow":
+                invocation.return_value(GLib.Variant("(b)", (False,)))
+            elif method == "AboutToShowGroup":
+                invocation.return_value(GLib.Variant("(aiai)", ([], [])))
+            else:
+                invocation.return_value(None)
+        except Exception as exc:  # noqa: BLE001
+            log_tray(f"DBusMenu {method}: {exc}")
+            invocation.return_dbus_error("org.freedesktop.DBus.Error.Failed", str(exc))
+
+    def _invoke(self, entry):
+        action = entry.get("action")
+        if action is None:
+            return
+        try:
+            if entry.get("type") == "check":
+                action(not entry.get("checked"))
+            else:
+                action()
+        except Exception as exc:  # noqa: BLE001
+            log_tray(f"действие меню: {exc}")
+        GLib.idle_add(self._later_refresh)
+
+    def _later_refresh(self):
+        self.tray.refresh()
+        return False
+
+
+class AppIndicatorBackend:
+    """AyatanaAppIndicator/AppIndicator3 — для GNOME, XFCE, Unity."""
+
+    def __init__(self, tray):
+        self.tray = tray
+        self.indicator = AppIndicator.Indicator.new(
+            "yandex-rclone-tray",
+            str(ICONS / "yd-idle.svg"),
+            AppIndicator.IndicatorCategory.APPLICATION_STATUS,
+        )
+        self.indicator.set_status(AppIndicator.IndicatorStatus.ACTIVE)
+        self.indicator.set_icon_full(str(ICONS / "yd-idle.svg"), "Яндекс.Диск")
+        self.indicator.set_title("Яндекс.Диск")
+        self.menu = build_gtk_menu(tray, [])
+        self.indicator.set_menu(self.menu)
+        self._menu_sig = None
+        self._icon = "yd-idle.svg"
+
+    def apply(self, *, icon, title, tooltip, attention, model):  # noqa: ARG002
+        if icon != self._icon:
+            self._icon = icon
+            self.indicator.set_icon_full(str(ICONS / icon), "Яндекс.Диск")
+        self.indicator.set_title(title)
+        signature = menu_signature(model)
+        if signature != self._menu_sig:
+            self._menu_sig = signature
+            self.menu = build_gtk_menu(self.tray, model)
+            self.indicator.set_menu(self.menu)
+
+
+class StatusIconBackend:
+    """Gtk.StatusIcon — запасной вариант для старых X11-сред."""
+
+    def __init__(self, tray):
+        self.tray = tray
+        self.icon = Gtk.StatusIcon()
+        self.icon.set_from_file(str(ICONS / "yd-idle.svg"))
+        self.icon.set_tooltip_text("Яндекс.Диск")
+        self.icon.connect("popup-menu", self._on_popup)
+        self.icon.set_visible(True)
+        self.menu = build_gtk_menu(tray, [])
+        self._menu_sig = None
+        self._icon = "yd-idle.svg"
+
+    def _on_popup(self, _icon, button, activate_time):
+        self.menu.popup(None, None, None, None, button, activate_time)
+
+    def apply(self, *, icon, title, tooltip, attention, model):  # noqa: ARG002
+        if icon != self._icon:
+            self._icon = icon
+            self.icon.set_from_file(str(ICONS / icon))
+        self.icon.set_tooltip_text(f"{title}\n{tooltip[1]}" if tooltip[1] else title)
+        signature = menu_signature(model)
+        if signature != self._menu_sig:
+            self._menu_sig = signature
+            self.menu = build_gtk_menu(self.tray, model)
+
+
+def make_backend(tray):
+    kind = detect_backend()
+    log_tray(f"бэкенд индикатора: {kind}")
+    try:
+        if kind == "sni":
+            return SniBackend(tray)
+        if kind == "appindicator" and AppIndicator is not None:
+            return AppIndicatorBackend(tray)
+        return StatusIconBackend(tray)
+    except Exception as exc:  # noqa: BLE001
+        log_tray(f"не удалось запустить бэкенд {kind}: {exc}")
+    if AppIndicator is not None:
+        try:
+            return AppIndicatorBackend(tray)
+        except Exception as exc:  # noqa: BLE001
+            log_tray(f"AppIndicator недоступен: {exc}")
+    return StatusIconBackend(tray)
+
+
+class Tray:
+    def __init__(self):
+        self.folders_loading = False
+        self.cloud_dirs = []
+        self.cloud_error = ""
+        self.last_state = None
+        self._conflict_sig = None
+        self._skip_sig = None
+        self.handoff_started = None
+        self.handoff_deadline = 0.0
+        self._last_finished = None
+        self._cycle_max_transfers = 0
+        self.backend = make_backend(self)
+        self.load_cloud_dirs_async()
+        self.refresh()
+        GLib.timeout_add_seconds(2, self.refresh)
+        GLib.timeout_add_seconds(300, self.load_cloud_dirs_async)
+
+    # ---------- статус ----------
+
+    def status_text(self, status, state, paused):
+        parts = [STATE_TEXT.get(state, state)]
+        folder = status.get("folder") or ""
+        percent = status.get("percent")
+        if state == "syncing" and folder:
+            parts.append(folder)
+        if state == "syncing" and percent is not None:
+            parts.append(f"{percent:.0f} %")
+        return " — ".join(parts)
+
+    def detail_text(self, status, state, paused, active):
+        if state == "syncing" and status.get("percent") is None:
+            elapsed = fmt_elapsed(status.get("lastAttempt"))
+            return "обход файлов" + (f" · {elapsed}" if elapsed else "")
+        if state == "syncing":
+            bits = []
+            speed = status.get("speed")
+            if speed:
+                bits.append(fmt_bytes(speed) + "/с")
+            if status.get("eta"):
+                bits.append("осталось " + fmt_eta(status["eta"]))
+            if status.get("transfers"):
+                bits.append(f"{int(status['transfers'])} файл(ов)")
+            return " · ".join(bits)
+        if state == "error":
+            return (status.get("lastError") or "см. журнал")[:140]
+        if state == "offline":
+            return (status.get("lastError") or "проверьте сеть")[:140]
+        if paused and not active:
+            return "нажмите «Запустить службу»"
+        return ""
+
+    def refresh(self):
+        status = read_json(STATUS, {})
+        active = service_active()
+        state = status.get("state") or "idle"
+        paused = (FLAGS / "pause").exists() or bool(status.get("paused"))
+
+        if not active:
+            state = "stopped"
+        elif paused:
+            state = "paused"
+
+        icon = ICON_FOR.get(state, "yd-idle.svg")
+        text = self.status_text(status, state, paused)
+        detail = self.detail_text(status, state, paused, active)
+        title = "Яндекс.Диск: " + text
+        tooltip = ("Яндекс.Диск", text + (f" · {detail}" if detail else ""))
+        attention = state in ("error", "offline")
+
+        model = self.build_menu_model(status, state, active, paused)
+        self.backend.apply(icon=icon, title=title, tooltip=tooltip,
+                           attention=attention, model=model)
+
+        if state == "syncing":
+            self._cycle_max_transfers = max(self._cycle_max_transfers,
+                                            int(status.get("transfers") or 0))
+
+        finished = status.get("cycleFinished")
+        if finished and finished != self._last_finished:
+            if self._last_finished is not None:
+                ncfg = load_cfg().get("notify") or {}
+                if ncfg.get("done", True) and self._cycle_max_transfers > 0:
+                    notify("Яндекс.Диск", "Синхронизация завершена, изменения переданы.")
+                if ncfg.get("conflicts", True) and (status.get("conflictCount") or 0) > 0:
+                    last = (status.get("conflicts") or [{}])[-1]
+                    notify("Яндекс.Диск: конфликт",
+                           (last.get("message") or "подробности в меню «Конфликты»")[:200])
+            self._last_finished = finished
+            self._cycle_max_transfers = 0
+
+        if state != self.last_state:
+            if state == "error" and status.get("lastError"):
+                ncfg = load_cfg().get("notify") or {}
+                if ncfg.get("errors", True):
+                    notify("Яндекс.Диск: ошибка", (status.get("lastError") or "")[:200])
+            self.last_state = state
+        return True
+
+    # ---------- меню ----------
+
+    def build_menu_model(self, status, state, active, paused):
+        items = []
+        items.append({"type": "item",
+                      "label": "Яндекс.Диск — " + self.status_text(status, state, paused),
+                      "enabled": False})
+        detail = self.detail_text(status, state, paused, active)
+        if detail:
+            items.append({"type": "item", "label": detail, "enabled": False})
+        items.append({"type": "item",
+                      "label": "Последняя: " + (fmt_time(status.get("lastOk")) or "ещё не было"),
+                      "enabled": False})
+        quota = status.get("quota") or {}
+        if quota.get("free"):
+            items.append({"type": "item",
+                          "label": "Свободно в облаке: " + fmt_bytes(quota["free"]),
+                          "enabled": False})
+        items.append({"type": "separator"})
+        items.append({"type": "item", "label": "Синхронизировать сейчас",
+                      "enabled": active, "action": self.on_sync_now})
+        items.append({"type": "item", "label": "Передать на другой ПК",
+                      "action": self.on_handoff})
+        if active:
+            items.append({"type": "item",
+                          "label": "Продолжить" if paused else "Пауза",
+                          "action": self.on_pause})
+        else:
+            items.append({"type": "item", "label": "Запустить службу",
+                          "action": self.on_start})
+        items.append({"type": "separator"})
+        items.append({"type": "submenu", "label": "Папки синхронизации",
+                      "children": self.folders_model()})
+        conflicts = status.get("conflicts") or []
+        conflict_count = status.get("conflictCount")
+        if conflict_count is None:
+            conflict_count = len(conflicts)
+        items.append({"type": "submenu",
+                      "label": f"Конфликты: {conflict_count}" if conflict_count else "Конфликты: нет",
+                      "children": self.conflicts_model(conflicts)})
+        skipped = self.skipped_rows()
+        items.append({"type": "submenu",
+                      "label": f"Пропущенные файлы: {len(skipped)}" if skipped else "Пропущенные файлы: нет",
+                      "children": self.skipped_model(skipped)})
+        items.append({"type": "item", "label": "Открыть папку синхронизации",
+                      "action": self.on_open_folder})
+        items.append({"type": "item", "label": "Открыть журнал",
+                      "action": self.on_open_log})
+        items.append({"type": "item", "label": "Открыть Яндекс.Диск в браузере",
+                      "action": self.on_open_web})
+        items.append({"type": "separator"})
+        items.append({"type": "item", "label": "Настройки…", "action": self.on_settings})
+        items.append({"type": "item", "label": "Закрыть индикатор",
+                      "action": lambda: Gtk.main_quit()})
+        return items
+
+    def folders_model(self):
+        cfg = load_cfg()
+        selected = list(cfg.get("folders") or [])
+        names = sorted(set(selected) | set(self.cloud_dirs or []))
+        children = []
+        if self.folders_loading and not names:
+            children.append({"type": "item", "label": "Загружаю список…", "enabled": False})
+        for name in names:
+            children.append({
+                "type": "check",
+                "label": name,
+                "checked": name in selected,
+                "action": (lambda value, folder=name: self.on_folder_toggled(folder, value)),
+            })
+        if not names:
+            children.append({"type": "item", "label": "Папок нет", "enabled": False})
+        children.append({"type": "separator"})
+        children.append({"type": "item", "label": "Обновить список из облака",
+                         "action": self.load_cloud_dirs_async})
+        return children
+
+    def conflicts_model(self, conflicts):
+        children = []
+        if not conflicts:
+            children.append({"type": "item",
+                             "label": "за последний проход конфликтов нет",
+                             "enabled": False})
+            return children
+        for entry in conflicts[-20:]:
+            if not isinstance(entry, dict):
+                continue
+            folder = entry.get("folder") or ""
+            message = (entry.get("message") or "").replace("\n", " ")
+            label = f"{folder}: {message[:90]}" if folder else message[:100]
+            children.append({"type": "item", "label": label, "enabled": False})
+        return children
+
+    def skipped_rows(self):
+        data = read_json(SKIP, {})
+        rows = []
+        if isinstance(data, dict):
+            for folder, entries in data.items():
+                if isinstance(entries, list):
+                    for entry in entries:
+                        if isinstance(entry, dict) and entry.get("path"):
+                            rows.append((str(folder), entry))
+        return rows
+
+    def skipped_model(self, rows):
+        children = []
+        if not rows:
+            children.append({"type": "item", "label": "таких файлов нет", "enabled": False})
+            return children
+        for folder, entry in rows[:20]:
+            item = {"type": "item", "label": f"{folder}: {entry.get('path')}"[:110],
+                    "enabled": False}
+            if entry.get("lastError"):
+                item["tooltip"] = str(entry["lastError"])[:300]
+            children.append(item)
+        children.append({"type": "separator"})
+        children.append({"type": "item", "label": "Повторить все",
+                         "action": self.on_retry_skipped})
+        return children
+
+    # ---------- действия ----------
+
+    def on_activate(self):
+        self.on_open_folder()
+        return False
+
+    def on_sync_now(self, *_):
+        wake_daemon()
+
+    def on_handoff(self, *_):
+        (FLAGS / "pause").unlink(missing_ok=True)
+        wake_daemon()
+        self.handoff_started = datetime.now().astimezone()
+        self.handoff_deadline = time.monotonic() + 3600
+        notify("Яндекс.Диск", "Синхронизирую изменения. Дождитесь уведомления о завершении.")
+        GLib.timeout_add_seconds(3, self.watch_handoff)
+
+    def watch_handoff(self):
+        if not self.handoff_started:
+            return False
+        status = read_json(STATUS, {})
+        state = status.get("state") or "idle"
+        finished = status.get("cycleFinished")
+        if finished:
+            try:
+                done = datetime.fromisoformat(finished)
+            except ValueError:
+                done = None
+            if done and done >= self.handoff_started - timedelta(seconds=5) and state != "syncing":
+                if state in ("error", "offline"):
+                    notify("Яндекс.Диск: передача",
+                           "Синхронизация завершилась с ошибкой — проверьте журнал.")
+                else:
+                    notify("Яндекс.Диск",
+                           "Все изменения в облаке. Можно переключаться на другой ПК.")
+                self.handoff_started = None
+                return False
+        if time.monotonic() > self.handoff_deadline:
+            notify("Яндекс.Диск", "Передача не завершилась за час. Проверьте статус в трее.")
+            self.handoff_started = None
+            return False
+        return True
+
+    def on_open_log(self, *_):
+        open_log()
+
+    def on_retry_skipped(self, *_):
+        write_json(SKIP, {})
+        self._skip_sig = None
+        wake_daemon()
+        notify("Яндекс.Диск", "Список пропущенных очищен, файлы будут проверены заново.")
+
+    def on_pause(self, *_):
+        FLAGS.mkdir(parents=True, exist_ok=True)
+        flag = FLAGS / "pause"
+        if flag.exists():
+            flag.unlink()
+            start_service()
+        else:
+            flag.write_text("1", encoding="utf-8")
+
+    def on_start(self, *_):
+        (FLAGS / "pause").unlink(missing_ok=True)
+        start_service()
+
+    def on_open_folder(self, *_):
+        cfg = load_cfg()
+        folder = Path(cfg.get("localRoot") or (HOME / "YandexDisk")).expanduser()
+        folder.mkdir(parents=True, exist_ok=True)
+        open_path(folder)
+
+    def on_open_web(self, *_):
+        open_path("https://disk.yandex.ru/client/disk")
+
+    # ---------- папки ----------
+
+    def load_cloud_dirs_async(self, *_):
+        if self.folders_loading:
+            return False
+        self.folders_loading = True
+
+        def worker():
+            cfg = load_cfg()
+            remote = cfg.get("remote") or "yandex"
+            root = (cfg.get("remoteRoot") or "").strip("/")
+            target = f"{remote}:{root}" if root else f"{remote}:"
+            try:
+                res = subprocess.run([RCLONE, "lsf", target, "--dirs-only", "--max-depth", "1"],
+                                     capture_output=True, text=True, timeout=90)
+                dirs = sorted({line.rstrip("/") for line in res.stdout.splitlines() if line.strip()})
+                error = "" if res.returncode == 0 else "не удалось получить список из облака"
+            except (OSError, subprocess.TimeoutExpired):
+                dirs, error = [], "не удалось получить список из облака"
+            GLib.idle_add(self._cloud_dirs_loaded, dirs, error)
+
+        threading.Thread(target=worker, daemon=True).start()
+        return True
+
+    def _cloud_dirs_loaded(self, dirs, error):
+        self.folders_loading = False
+        self.cloud_dirs = dirs
+        self.cloud_error = error
+        self.refresh()
+        return False
+
+    def on_folder_toggled(self, name, value):
+        log_tray(f"папка «{name}» -> {'вкл' if value else 'выкл'}")
+        cfg = load_cfg()
+        folders = [f for f in (cfg.get("folders") or []) if f != name]
+        if value:
+            folders.append(name)
+        folders.sort()
+        if folders == list(cfg.get("folders") or []):
+            return
+        cfg["folders"] = folders
+        write_json(CONFIG, cfg)
+        wake_daemon()
+        notify("Яндекс.Диск", f"Папки обновлены: {len(folders)}. Изменения применятся со следующего прохода.")
+
+    # ---------- настройки ----------
+
+    def on_settings(self, *_):
+        SettingsDialog(self).run()
+
+    def request_resync(self):
+        request_resync()
+
+    def run(self):
+        if isinstance(self.backend, SniBackend):
+            GLib.MainLoop().run()
+        else:
+            Gtk.main()
+
+
+class SettingsDialog:
+    def __init__(self, tray):
+        self.tray = tray
+        self.cfg = load_cfg()
+        self.dialog = Gtk.Dialog(title="Яндекс.Диск — настройки")
+        self.dialog.set_default_size(700, 660)
+        self.dialog.add_button("Отмена", Gtk.ResponseType.CANCEL)
+        self.dialog.add_button("Сохранить", Gtk.ResponseType.OK)
+        self.dialog.set_default_response(Gtk.ResponseType.OK)
+
+        notebook = Gtk.Notebook()
+        notebook.set_margin_start(12)
+        notebook.set_margin_end(12)
+        notebook.set_margin_top(10)
+        notebook.set_margin_bottom(10)
+        self.dialog.get_content_area().pack_start(notebook, True, True, 0)
+
+        notebook.append_page(self.page_main(), Gtk.Label(label="Основное"))
+        notebook.append_page(self.page_conflicts(), Gtk.Label(label="Конфликты"))
+        notebook.append_page(self.page_safety(), Gtk.Label(label="Безопасность"))
+        notebook.append_page(self.page_excludes(), Gtk.Label(label="Исключения"))
+        notebook.append_page(self.page_notifications(), Gtk.Label(label="Уведомления"))
+        notebook.append_page(self.page_links(), Gtk.Label(label="Ссылки"))
+        notebook.append_page(self.page_service(), Gtk.Label(label="Служба"))
+        self.dialog.show_all()
+
+    # ---------- вспомогательные элементы ----------
+
+    def _grid(self):
+        grid = Gtk.Grid(column_spacing=12, row_spacing=8,
+                        margin_start=12, margin_end=12, margin_top=12, margin_bottom=12)
+        return grid
+
+    def _label(self, text):
+        return Gtk.Label(label=text, xalign=0)
+
+    def _hint(self, text):
+        label = Gtk.Label(label=text, xalign=0)
+        label.set_line_wrap(True)
+        label.get_style_context().add_class("dim-label")
+        return label
+
+    def _spin(self, low, high, step, value):
+        spin = Gtk.SpinButton.new_with_range(low, high, step)
+        spin.set_value(int(value))
+        return spin
+
+    def _combo(self, options, current):
+        combo = Gtk.ComboBoxText()
+        ids = []
+        for value, label in options:
+            combo.append(value, label)
+            ids.append(value)
+        if current in ids:
+            combo.set_active_id(str(current))
+        elif ids:
+            combo.set_active_id(ids[0])
+        return combo
+
+    # ---------- страницы ----------
+
+    def page_main(self):
+        cfg = self.cfg
+        grid = self._grid()
+        row = 0
+
+        grid.attach(self._label("Интервал проверки, минут:"), 0, row, 1, 1)
+        self.interval = self._spin(1, 1440, 1,
+                                   int(cfg.get("intervalSeconds") or 600) // 60)
+        grid.attach(self.interval, 1, row, 2, 1)
+        row += 1
+
+        grid.attach(self._label("Одновременных передач:"), 0, row, 1, 1)
+        self.transfers = self._spin(1, 32, 1, cfg.get("transfers") or 8)
+        grid.attach(self.transfers, 1, row, 2, 1)
+        row += 1
+
+        grid.attach(self._label("Параллельных проверок:"), 0, row, 1, 1)
+        self.checkers = self._spin(1, 64, 1, cfg.get("checkers") or 16)
+        grid.attach(self.checkers, 1, row, 2, 1)
+        row += 1
+
+        grid.attach(self._label("Запросов к API в секунду:"), 0, row, 1, 1)
+        self.tpslimit = self._spin(0, 50, 1, cfg.get("tpslimit") or 4)
+        grid.attach(self.tpslimit, 1, row, 2, 1)
+        row += 1
+
+        grid.attach(self._label("Окно сравнения времени:"), 0, row, 1, 1)
+        self.modify_window = Gtk.Entry()
+        self.modify_window.set_text(str(cfg.get("modifyWindow") or "2s"))
+        grid.attach(self.modify_window, 1, row, 2, 1)
+        row += 1
+
+        grid.attach(self._label("Лимит скорости:"), 0, row, 1, 1)
+        self.bwlimit = Gtk.Entry()
+        self.bwlimit.set_text(str(cfg.get("bwlimit") or ""))
+        self.bwlimit.set_placeholder_text("пусто = без лимита, например 10M")
+        grid.attach(self.bwlimit, 1, row, 2, 1)
+        row += 1
+
+        self.track_renames = Gtk.CheckButton(label="Отслеживать переименования файлов и папок")
+        self.track_renames.set_active(bool(cfg.get("trackRenames", True)))
+        grid.attach(self.track_renames, 0, row, 3, 1)
+        row += 1
+
+        self.empty_dirs = Gtk.CheckButton(label="Синхронизировать пустые папки")
+        self.empty_dirs.set_active(bool(cfg.get("createEmptyDirs", True)))
+        grid.attach(self.empty_dirs, 0, row, 3, 1)
+        row += 1
+
+        grid.attach(self._label("Локальный каталог:"), 0, row, 1, 1)
+        self.local_root = Gtk.Entry()
+        self.local_root.set_text(str(cfg.get("localRoot") or (HOME / "YandexDisk")))
+        self.local_root.set_hexpand(True)
+        grid.attach(self.local_root, 1, row, 1, 1)
+        choose = Gtk.Button(label="Выбрать…")
+        choose.connect("clicked", self.on_choose_folder)
+        grid.attach(choose, 2, row, 1, 1)
+        row += 1
+
+        grid.attach(self._label("Точка монтирования:"), 0, row, 1, 1)
+        self.require_mount = Gtk.Entry()
+        self.require_mount.set_text(str(cfg.get("requireMount") or ""))
+        self.require_mount.set_placeholder_text("пусто = не проверять, например /Files")
+        grid.attach(self.require_mount, 1, row, 2, 1)
+        row += 1
+
+        grid.attach(self._hint(
+            "Интервал, число передач и лимит запросов применяются со следующего прохода. "
+            "Запросов к API у Яндекса около 5 в секунду: 4 — безопасное значение."),
+            0, row, 3, 1)
+        return grid
+
+    def page_conflicts(self):
+        cfg = self.cfg
+        grid = self._grid()
+        row = 0
+
+        grid.attach(self._label("Побеждает:"), 0, row, 1, 1)
+        self.conflict = self._combo([
+            ("newer", "Более новый файл"),
+            ("older", "Более старый файл"),
+            ("larger", "Файл большего размера"),
+            ("smaller", "Файл меньшего размера"),
+            ("path1", "Копия в облаке"),
+            ("path2", "Локальная копия"),
+            ("none", "Не разрешать автоматически"),
+        ], cfg.get("conflictResolve") or "newer")
+        grid.attach(self.conflict, 1, row, 2, 1)
+        row += 1
+
+        grid.attach(self._label("Проигравший:"), 0, row, 1, 1)
+        self.loser = self._combo([
+            ("delete", "Удалить (в корзину Яндекса)"),
+            ("num", "Переименовать: файл.conflict1"),
+            ("pathname", "Переименовать с суффиксом"),
+        ], cfg.get("conflictLoser") or "delete")
+        grid.attach(self.loser, 1, row, 2, 1)
+        row += 1
+
+        grid.attach(self._label("Суффикс:"), 0, row, 1, 1)
+        self.suffix = Gtk.Entry()
+        self.suffix.set_text(str(cfg.get("conflictSuffix") or "conflict"))
+        grid.attach(self.suffix, 1, row, 2, 1)
+        row += 1
+
+        grid.attach(self._hint(
+            "«Удалить» даёт ровно одну актуальную версию без дубликатов: при конфликте "
+            "остаётся более свежий файл, а проигравший уходит в корзину облака (30 дней). "
+            "Родной клиент Яндекса на другом ПК свои конфликты помечает как "
+            "«конфликтная копия» — такие файлы видны в меню «Конфликты»."),
+            0, row, 3, 1)
+        return grid
+
+    def page_safety(self):
+        cfg = self.cfg
+        grid = self._grid()
+        row = 0
+
+        grid.attach(self._label("Максимум удалений за проход:"), 0, row, 1, 1)
+        self.max_delete = self._spin(0, 100000, 10, cfg.get("maxDelete") or 100)
+        grid.attach(self.max_delete, 1, row, 2, 1)
+        row += 1
+
+        grid.attach(self._label("Максимум удаляемого объёма:"), 0, row, 1, 1)
+        self.max_delete_size = Gtk.Entry()
+        self.max_delete_size.set_text(str(cfg.get("maxDeleteSize") or "1G"))
+        self.max_delete_size.set_placeholder_text("например 1G, пусто = без ограничения")
+        grid.attach(self.max_delete_size, 1, row, 2, 1)
+        row += 1
+
+        grid.attach(self._label("Возраст блокировки bisync:"), 0, row, 1, 1)
+        self.max_lock = Gtk.Entry()
+        self.max_lock.set_text(str(cfg.get("maxLock") or "2m"))
+        self.max_lock.set_placeholder_text("например 2m")
+        grid.attach(self.max_lock, 1, row, 2, 1)
+        row += 1
+
+        grid.attach(self._label("Попыток до исключения файла:"), 0, row, 1, 1)
+        self.skip_after = self._spin(1, 100, 1, cfg.get("skipAfterFailures") or 3)
+        grid.attach(self.skip_after, 1, row, 2, 1)
+        row += 1
+
+        grid.attach(self._hint(
+            "Если файл в облаке повреждён и не скачивается, после указанного числа "
+            "попыток он исключается из прохода, чтобы не блокировать всю папку. "
+            "Список таких файлов — в меню «Пропущенные файлы»."),
+            0, row, 3, 1)
+        return grid
+
+    def page_excludes(self):
+        cfg = self.cfg
+        grid = self._grid()
+        row = 0
+
+        grid.attach(self._label("Шаблоны исключений (по одному в строке):"), 0, row, 4, 1)
+        row += 1
+
+        view = Gtk.TextView()
+        view.set_wrap_mode(Gtk.WrapMode.NONE)
+        view.get_buffer().set_text("\n".join(cfg.get("excludes") or []))
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_size_request(-1, 230)
+        scroll.add(view)
+        grid.attach(scroll, 0, row, 4, 1)
+        self.excludes_view = view
+        row += 1
+
+        box = Gtk.Box(spacing=6)
+        presets = (
+            ("Зависимости", ["**/node_modules/**", "**/.deps/**", "**/.deps-macos/**",
+                             "**/.venv/**", "**/venv/**", "**/__pycache__/**", "**/*.pyc"]),
+            ("Сборка", ["**/dist/**", "**/build/**", "**/_toolchain/**"]),
+            ("Временные", ["~$*", ".~lock.*", "*.tmp", ".goutputstream-*",
+                           ".DS_Store", "desktop.ini"]),
+        )
+        for label, patterns in presets:
+            button = Gtk.Button(label=label)
+            button.connect("clicked", lambda _w, p=patterns: self.add_patterns(p))
+            box.pack_start(button, False, False, 0)
+        grid.attach(box, 0, row, 4, 1)
+        row += 1
+
+        grid.attach(self._hint(
+            "Зависимости и артефакты сборки не нужно хранить в облаке: они "
+            "восстанавливаются командами npm install и сборкой проекта. "
+            "После изменения списка будет выполнена полная пересинхронизация."),
+            0, row, 4, 1)
+        row += 1
+
+        resync = Gtk.Button(label="Полная пересинхронизация")
+        resync.connect("clicked", self.on_resync)
+        grid.attach(resync, 0, row, 1, 1)
+        return grid
+
+    def page_notifications(self):
+        cfg = self.cfg
+        notify_cfg = cfg.get("notify") if isinstance(cfg.get("notify"), dict) else {}
+        grid = self._grid()
+        row = 0
+
+        self.notify_done = Gtk.CheckButton(label="Сообщать о завершении синхронизации")
+        self.notify_done.set_active(bool(notify_cfg.get("done", True)))
+        grid.attach(self.notify_done, 0, row, 3, 1)
+        row += 1
+
+        self.notify_errors = Gtk.CheckButton(label="Сообщать об ошибках")
+        self.notify_errors.set_active(bool(notify_cfg.get("errors", True)))
+        grid.attach(self.notify_errors, 0, row, 3, 1)
+        row += 1
+
+        self.notify_conflicts = Gtk.CheckButton(label="Сообщать о конфликтах")
+        self.notify_conflicts.set_active(bool(notify_cfg.get("conflicts", True)))
+        grid.attach(self.notify_conflicts, 0, row, 3, 1)
+        row += 1
+
+        grid.attach(self._hint(
+            "Уведомления показываются через системный центр сообщений. "
+            "Кнопка «Передать на другой ПК» всегда сообщает о завершении."),
+            0, row, 3, 1)
+        return grid
+
+    def page_links(self):
+        cfg = self.cfg
+        links = cfg.get("links") if isinstance(cfg.get("links"), dict) else {}
+        links = {**LINK_DEFAULTS, **{k: v for k, v in links.items() if k in LINK_DEFAULTS}}
+        grid = self._grid()
+        row = 0
+
+        self.links_enabled = Gtk.CheckButton(
+            label="Показывать пункт «Яндекс.Диск» в контекстном меню Dolphin")
+        self.links_enabled.set_active(bool(links.get("enabled", True)))
+        grid.attach(self.links_enabled, 0, row, 3, 1)
+        row += 1
+
+        self.links_clipboard = Gtk.CheckButton(label="Копировать ссылку в буфер обмена")
+        self.links_clipboard.set_active(bool(links.get("copyToClipboard", True)))
+        grid.attach(self.links_clipboard, 0, row, 3, 1)
+        row += 1
+
+        self.links_notify = Gtk.CheckButton(label="Показывать уведомление о результате")
+        self.links_notify.set_active(bool(links.get("notify", True)))
+        grid.attach(self.links_notify, 0, row, 3, 1)
+        row += 1
+
+        self.links_auto_upload = Gtk.CheckButton(
+            label="Загружать в облако, если файл ещё не синхронизирован")
+        self.links_auto_upload.set_active(bool(links.get("autoUpload", True)))
+        grid.attach(self.links_auto_upload, 0, row, 3, 1)
+        row += 1
+
+        grid.attach(self._label("Remote для ссылок (необязательно):"), 0, row, 1, 1)
+        self.links_remote = Gtk.Entry()
+        self.links_remote.set_text(str(links.get("remote") or ""))
+        self.links_remote.set_placeholder_text("например yandex-oauth")
+        grid.attach(self.links_remote, 1, row, 2, 1)
+        row += 1
+
+        available, remote, kind = self._link_capability()
+        if available:
+            status = f"Публичные ссылки: доступны (remote: {remote})."
+        else:
+            status = (f"Публичные ссылки: недоступны — подключение «{remote}» "
+                      f"типа «{kind}» не умеет их создавать. Нужен OAuth-remote "
+                      "(REST API, type = yandex).")
+        grid.attach(self._hint(status), 0, row, 3, 1)
+        row += 1
+
+        grid.attach(self._hint(
+            "Правый клик по файлу или папке внутри синхронизируемого каталога: "
+            "«Яндекс.Диск» → «Скопировать ссылку». С автозагрузкой файл уходит "
+            "в облако сразу, не дожидаясь прохода; для папки публикуется всё её "
+            "содержимое."),
+            0, row, 3, 1)
+        return grid
+
+    def _link_capability(self):
+        cfg = load_cfg()
+        links = cfg.get("links") if isinstance(cfg.get("links"), dict) else {}
+        preferred = (str(links.get("remote") or "").strip(":")
+                     or str(cfg.get("remote") or "yandex").strip(":") or "yandex")
+        types = {}
+        try:
+            res = subprocess.run([RCLONE, "config", "dump"],
+                                 capture_output=True, text=True, timeout=20)
+            if res.returncode == 0:
+                data = json.loads(res.stdout or "{}")
+                if isinstance(data, dict):
+                    types = {name: str(value.get("type") or "")
+                             for name, value in data.items()
+                             if isinstance(value, dict)}
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            types = {}
+        if not types:
+            return True, preferred, ""
+        if types.get(preferred) == "yandex":
+            return True, preferred, "yandex"
+        for name, kind in sorted(types.items()):
+            if kind == "yandex":
+                return True, name, "yandex"
+        return False, preferred, types.get(preferred, "")
+
+    def page_service(self):
+        cfg = self.cfg
+        grid = self._grid()
+        row = 0
+
+        self.autostart = Gtk.CheckButton(label="Запускать службу синхронизации при входе")
+        self.autostart.set_active(service_enabled())
+        grid.attach(self.autostart, 0, row, 3, 1)
+        row += 1
+
+        box = Gtk.Box(spacing=6)
+        restart = Gtk.Button(label="Перезапустить службу")
+        restart.connect("clicked", self.on_restart)
+        box.pack_start(restart, False, False, 0)
+        open_log = Gtk.Button(label="Открыть журнал")
+        open_log.connect("clicked", lambda *_: self.tray.on_open_log())
+        box.pack_start(open_log, False, False, 0)
+        grid.attach(box, 0, row, 3, 1)
+        row += 1
+
+        try:
+            version = subprocess.run(["rclone", "version"], capture_output=True,
+                                     text=True, timeout=10).stdout.splitlines()[0]
+        except (OSError, subprocess.TimeoutExpired, IndexError):
+            version = "rclone не найден"
+        info = Gtk.Label(xalign=0)
+        info.set_line_wrap(True)
+        info.set_text(
+            f"rclone: {version}\n"
+            f"Каталог: {cfg.get('localRoot')}\n"
+            f"Папок в синхронизации: {len(cfg.get('folders') or [])}\n"
+            f"Настройки: {CONFIG}"
+        )
+        info.get_style_context().add_class("dim-label")
+        grid.attach(info, 0, row, 3, 1)
+        row += 1
+
+        grid.attach(self._hint(
+            "Автозапуск включает и выключает systemd-службу пользователя. "
+            "Перезапуск прерывает текущий проход — после него потребуется "
+            "пересинхронизация."),
+            0, row, 3, 1)
+        return grid
+
+    # ---------- действия ----------
+
+    def add_patterns(self, patterns):
+        buffer = self.excludes_view.get_buffer()
+        text = buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), False)
+        existing = [line.strip() for line in text.splitlines() if line.strip()]
+        for pattern in patterns:
+            if pattern not in existing:
+                existing.append(pattern)
+        buffer.set_text("\n".join(existing))
+
+    def on_choose_folder(self, *_):
+        chooser = Gtk.FileChooserDialog(title="Локальный каталог синхронизации",
+                                        action=Gtk.FileChooserAction.SELECT_FOLDER)
+        chooser.add_buttons("Отмена", Gtk.ResponseType.CANCEL,
+                            "Выбрать", Gtk.ResponseType.OK)
+        chooser.set_current_folder(self.local_root.get_text() or str(HOME))
+        if chooser.run() == Gtk.ResponseType.OK:
+            self.local_root.set_text(chooser.get_filename() or "")
+        chooser.destroy()
+
+    def on_restart(self, *_):
+        systemctl("restart", SERVICE)
+        notify("Яндекс.Диск", "Служба перезапущена.")
+
+    def on_resync(self, *_):
+        confirm = Gtk.MessageDialog(transient_for=self.dialog, modal=True,
+                                    message_type=Gtk.MessageType.QUESTION,
+                                    buttons=Gtk.ButtonsType.OK_CANCEL,
+                                    text="Пересинхронизировать все папки?")
+        confirm.format_secondary_text(
+            "rclone заново построит список файлов с обеих сторон. "
+            "Данные не удаляются, но проход может быть долгим.")
+        response = confirm.run()
+        confirm.destroy()
+        if response == Gtk.ResponseType.OK:
+            self.tray.request_resync()
+
+    def run(self):
+        response = self.dialog.run()
+        if response == Gtk.ResponseType.OK:
+            self.save()
+        self.dialog.destroy()
+
+    def _apply_link_menu(self, enabled):
+        control = shutil.which("yandex-rclone-control")
+        if not control:
+            candidate = HOME / ".local" / "bin" / "yandex-rclone-control"
+            control = str(candidate) if candidate.exists() else ""
+        if not control:
+            return
+        try:
+            subprocess.run([sys.executable, control,
+                            "link-menu", "on" if enabled else "off"],
+                           capture_output=True, timeout=180, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    def save(self):
+        cfg = load_cfg()
+        old_excludes = list(cfg.get("excludes") or [])
+        old_root = cfg.get("localRoot")
+
+        cfg["intervalSeconds"] = int(self.interval.get_value()) * 60
+        cfg["transfers"] = int(self.transfers.get_value())
+        cfg["checkers"] = int(self.checkers.get_value())
+        cfg["tpslimit"] = int(self.tpslimit.get_value())
+        cfg["modifyWindow"] = self.modify_window.get_text().strip() or "2s"
+        cfg["bwlimit"] = self.bwlimit.get_text().strip()
+        cfg["trackRenames"] = self.track_renames.get_active()
+        cfg["createEmptyDirs"] = self.empty_dirs.get_active()
+        cfg["requireMount"] = self.require_mount.get_text().strip()
+
+        root = self.local_root.get_text().strip()
+        if root:
+            cfg["localRoot"] = root
+
+        cfg["conflictResolve"] = self.conflict.get_active_id() or "newer"
+        cfg["conflictLoser"] = self.loser.get_active_id() or "delete"
+        cfg["conflictSuffix"] = self.suffix.get_text().strip() or "conflict"
+
+        cfg["maxDelete"] = int(self.max_delete.get_value())
+        cfg["maxDeleteSize"] = self.max_delete_size.get_text().strip()
+        cfg["maxLock"] = self.max_lock.get_text().strip()
+        cfg["skipAfterFailures"] = int(self.skip_after.get_value())
+
+        buffer = self.excludes_view.get_buffer()
+        text = buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), False)
+        cfg["excludes"] = [line.strip() for line in text.splitlines() if line.strip()]
+
+        cfg["notify"] = {
+            "done": self.notify_done.get_active(),
+            "errors": self.notify_errors.get_active(),
+            "conflicts": self.notify_conflicts.get_active(),
+        }
+
+        cfg["links"] = {
+            "enabled": self.links_enabled.get_active(),
+            "copyToClipboard": self.links_clipboard.get_active(),
+            "notify": self.links_notify.get_active(),
+            "autoUpload": self.links_auto_upload.get_active(),
+            "remote": self.links_remote.get_text().strip(),
+        }
+
+        write_json(CONFIG, cfg)
+        Path(cfg["localRoot"]).expanduser().mkdir(parents=True, exist_ok=True)
+
+        if bool(cfg["links"]["enabled"]) != SERVICEMENU_FILE.exists():
+            self._apply_link_menu(bool(cfg["links"]["enabled"]))
+
+        want_autostart = self.autostart.get_active()
+        if want_autostart and not service_enabled():
+            systemctl("enable", SERVICE)
+        elif not want_autostart and service_enabled():
+            systemctl("disable", SERVICE)
+
+        filters_changed = old_excludes != cfg["excludes"]
+        if old_root and old_root != cfg["localRoot"]:
+            # листинги bisync привязаны к путям — при смене каталога начинаем заново
+            for path in (STATE / "bisync").glob("*"):
+                shutil.rmtree(path, ignore_errors=True)
+            for path in (STATE / "first-run").glob("*.done"):
+                path.unlink(missing_ok=True)
+            filters_changed = True
+
+        if filters_changed:
+            FLAGS.mkdir(parents=True, exist_ok=True)
+            (FLAGS / "resync").write_text(json.dumps("all"), encoding="utf-8")
+
+        wake_daemon()
+        message = "Настройки сохранены. Применятся со следующего прохода."
+        if filters_changed:
+            message += " Изменены фильтры — будет полная пересинхронизация."
+        notify("Яндекс.Диск", message)
+
+
+class SettingsHost:
+    """Минимальная замена Tray для окна настроек, запускаемого из плазмоида."""
+
+    def on_open_log(self, *_):
+        open_log()
+
+    def request_resync(self):
+        request_resync()
+
+
+def main():
+    if "--settings" in sys.argv[1:]:
+        SettingsDialog(SettingsHost()).run()
+        return 0
+    STATE.mkdir(parents=True, exist_ok=True)
+    lock = LOCK.open("w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("индикатор уже запущен", file=sys.stderr)
+        return 1
+
+    tray = Tray()  # noqa: F841
+    tray.run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

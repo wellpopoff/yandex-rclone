@@ -1,0 +1,732 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""yandex-rclone-tray — индикатор синхронизации Яндекс.Диска (pystray).
+
+Читает status.json демона yandex-rclone-sync, показывает состояние в системном
+трее (Windows/Linux/macOS через pystray) и позволяет управлять синхронизацией и
+списком папок без терминала.
+
+Запуск:
+    yandex-rclone-tray            индикатор в трее
+    yandex-rclone-tray --settings окно настроек (PyQt6)
+
+Требуются пакеты: pystray, Pillow (для иконок), PyQt6 (для настроек).
+"""
+import io
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import yandex_rclone_platform as platform
+
+try:
+    import pystray
+    from pystray import Menu, MenuItem
+except ImportError:  # pragma: no cover - pystray ставится установщиком
+    pystray = None
+
+try:
+    from PIL import Image
+except ImportError:  # pragma: no cover
+    Image = None
+
+HOME = Path.home()
+CONFIG = platform.config_dir() / "config.json"
+STATE = platform.state_dir()
+STATUS = STATE / "status.json"
+FLAGS = STATE / "flags"
+SKIP = STATE / "skip.json"
+ICON_DIRS = [platform.install_dir() / "icons", platform.share_dir() / "icons"]
+LOCK = STATE / "tray.lock"
+SERVICE = "yandex-rclone-sync.service"
+RCLONE = platform.find_rclone()
+
+LINK_DEFAULTS = {
+    "enabled": True,
+    "copyToClipboard": True,
+    "notify": True,
+    "autoUpload": True,
+    "remote": "",
+}
+
+STATE_TEXT = {
+    "idle": "Ожидание изменений",
+    "syncing": "Синхронизация",
+    "paused": "Пауза",
+    "error": "Ошибка",
+    "offline": "Нет связи с облаком",
+    "stopped": "Служба остановлена",
+}
+
+ICON_FOR = {
+    "idle": "yd-idle",
+    "syncing": "yd-sync",
+    "paused": "yd-paused",
+    "error": "yd-error",
+    "offline": "yd-error",
+    "stopped": "yd-paused",
+}
+
+# Цвета-заглушки, если PNG/ICO-иконки недоступны.
+_PLACEHOLDER_COLOR = {
+    "yd-idle": (76, 175, 80),
+    "yd-sync": (33, 150, 243),
+    "yd-paused": (158, 158, 158),
+    "yd-error": (229, 57, 53),
+}
+
+_IMAGE_CACHE = {}
+
+
+def read_json(path, default):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path, data):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
+def log_tray(message):
+    try:
+        path = STATE / "logs" / "tray.log"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(f"{datetime.now().astimezone():%Y-%m-%d %H:%M:%S} {message}\n")
+    except OSError:
+        pass
+
+
+def notify(title, body):
+    platform.notify(title, body)
+
+
+def open_path(target):
+    platform.open_path(target)
+
+
+def service_control(*args):
+    return platform.service_control(*args)
+
+
+def service_active():
+    res = service_control("is-active", SERVICE)
+    return bool(res and res.stdout.strip() == "active")
+
+
+def service_enabled():
+    res = service_control("is-enabled", SERVICE)
+    return bool(res and res.stdout.strip() == "enabled")
+
+
+def wake_daemon():
+    """Просит демон синхронизировать сейчас, не убивая текущий проход."""
+    FLAGS.mkdir(parents=True, exist_ok=True)
+    log_tray("пробуждение демона")
+    (FLAGS / "now").write_text("индикатор", encoding="utf-8")
+    if not service_active():
+        service_control("start", SERVICE)
+
+
+def start_service():
+    service_control("start", SERVICE)
+
+
+def open_log():
+    log_path = STATE / "logs" / "sync.log"
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.touch(exist_ok=True)
+    except OSError:
+        pass
+    open_path(log_path)
+
+
+def request_resync():
+    FLAGS.mkdir(parents=True, exist_ok=True)
+    (FLAGS / "resync").write_text(json.dumps("all"), encoding="utf-8")
+    for name in ("pause", "now"):
+        (FLAGS / name).unlink(missing_ok=True)
+    start_service()
+    (FLAGS / "now").write_text("1", encoding="utf-8")
+    notify("Яндекс.Диск", "Запущена полная пересинхронизация всех папок.")
+
+
+def fmt_bytes(value, suffix="Б"):
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return ""
+    for unit in ("", "К", "М", "Г", "Т"):
+        if abs(value) < 1024 or unit == "Т":
+            return f"{value:.0f} {unit}{suffix}" if unit == "" else f"{value:.1f} {unit}{suffix}"
+        value /= 1024
+    return ""
+
+
+def fmt_eta(seconds):
+    try:
+        seconds = int(seconds)
+    except (TypeError, ValueError):
+        return ""
+    if seconds < 0:
+        return ""
+    if seconds < 60:
+        return f"{seconds} с"
+    if seconds < 3600:
+        return f"{seconds // 60} мин {seconds % 60} с"
+    return f"{seconds // 3600} ч {(seconds % 3600) // 60} мин"
+
+
+def fmt_time(iso):
+    if not iso:
+        return ""
+    try:
+        return datetime.fromisoformat(iso).strftime("%d.%m %H:%M")
+    except ValueError:
+        return iso
+
+
+def fmt_elapsed(iso):
+    if not iso:
+        return ""
+    try:
+        started = datetime.fromisoformat(iso)
+    except ValueError:
+        return ""
+    seconds = int((datetime.now().astimezone() - started).total_seconds())
+    if seconds < 60:
+        return f"{seconds} с"
+    if seconds < 3600:
+        return f"{seconds // 60} мин"
+    return f"{seconds // 3600} ч {(seconds % 3600) // 60} мин"
+
+
+def load_cfg():
+    cfg = read_json(CONFIG, {})
+    return cfg if isinstance(cfg, dict) else {}
+
+
+def _placeholder_image(color):
+    key = ("placeholder", color)
+    if key in _IMAGE_CACHE:
+        return _IMAGE_CACHE[key]
+    img = Image.new("RGBA", (64, 64), color + (255,))
+    _IMAGE_CACHE[key] = img
+    return img
+
+
+def load_image(stem):
+    """Загружает иконку (png/ico, svg через cairosvg), иначе — заглушка."""
+    if stem in _IMAGE_CACHE:
+        return _IMAGE_CACHE[stem]
+    if Image is None:
+        img = _placeholder_image((128, 128, 128))
+        _IMAGE_CACHE[stem] = img
+        return img
+    for ext in (".png", ".ico", ".svg"):
+        for icons_dir in ICON_DIRS:
+            path = icons_dir / (stem + ext)
+            if not path.exists():
+                continue
+            try:
+                if ext == ".svg":
+                    try:
+                        import cairosvg
+                    except ImportError:
+                        continue
+                    png = cairosvg.svg2png(url=str(path), output_width=64, output_height=64)
+                    img = Image.open(io.BytesIO(png)).convert("RGBA")
+                else:
+                    img = Image.open(str(path)).convert("RGBA")
+                _IMAGE_CACHE[stem] = img
+                return img
+            except (OSError, ValueError):
+                continue
+    img = _placeholder_image(_PLACEHOLDER_COLOR.get(stem, (128, 128, 128)))
+    _IMAGE_CACHE[stem] = img
+    return img
+
+
+def menu_signature(items):
+    def norm(item):
+        data = {key: item.get(key) for key in ("type", "label", "enabled", "checked")}
+        if item.get("type") == "submenu":
+            data["children"] = [norm(child) for child in item.get("children") or []]
+        return data
+    return json.dumps([norm(item) for item in items], ensure_ascii=False, sort_keys=True)
+
+
+def _checked(value):
+    """Callable(один аргумент) → bool: pystray требует callable для `checked`."""
+    return lambda item: bool(value)
+
+
+class Tray:
+    def __init__(self):
+        self.folders_loading = False
+        self.cloud_dirs = []
+        self.cloud_error = ""
+        self.last_state = None
+        self._conflict_sig = None
+        self._skip_sig = None
+        self.handoff_started = None
+        self.handoff_deadline = 0.0
+        self._last_finished = None
+        self._cycle_max_transfers = 0
+        self._menu_sig = None
+        self._icon_stem = None
+        self._title = None
+        self._stop = threading.Event()
+
+        self.icon = pystray.Icon(
+            "yandex-rclone",
+            image=load_image("yd-idle"),
+            title="Яндекс.Диск",
+            menu=Menu(),
+        )
+        self.load_cloud_dirs_async()
+        self.refresh()
+
+        self._tick_thread = threading.Thread(target=self._tick_loop, daemon=True)
+        self._tick_thread.start()
+
+    # ---------- цикл опроса ----------
+
+    def _tick_loop(self):
+        last_cloud = time.monotonic()
+        while not self._stop.wait(2):
+            try:
+                self.refresh()
+            except Exception as exc:  # noqa: BLE001
+                log_tray(f"refresh: {exc}")
+            if time.monotonic() - last_cloud >= 300:
+                last_cloud = time.monotonic()
+                self.load_cloud_dirs_async()
+
+    # ---------- статус ----------
+
+    def status_text(self, status, state, paused):
+        parts = [STATE_TEXT.get(state, state)]
+        folder = status.get("folder") or ""
+        percent = status.get("percent")
+        if state == "syncing" and folder:
+            parts.append(folder)
+        if state == "syncing" and percent is not None:
+            parts.append(f"{percent:.0f} %")
+        return " — ".join(parts)
+
+    def detail_text(self, status, state, paused, active):
+        if state == "syncing" and status.get("percent") is None:
+            elapsed = fmt_elapsed(status.get("lastAttempt"))
+            return "обход файлов" + (f" · {elapsed}" if elapsed else "")
+        if state == "syncing":
+            bits = []
+            speed = status.get("speed")
+            if speed:
+                bits.append(fmt_bytes(speed) + "/с")
+            if status.get("eta"):
+                bits.append("осталось " + fmt_eta(status["eta"]))
+            if status.get("transfers"):
+                bits.append(f"{int(status['transfers'])} файл(ов)")
+            return " · ".join(bits)
+        if state == "error":
+            return (status.get("lastError") or "см. журнал")[:140]
+        if state == "offline":
+            return (status.get("lastError") or "проверьте сеть")[:140]
+        if paused and not active:
+            return "нажмите «Запустить службу»"
+        return ""
+
+    def refresh(self):
+        status = read_json(STATUS, {})
+        active = service_active()
+        state = status.get("state") or "idle"
+        paused = (FLAGS / "pause").exists() or bool(status.get("paused"))
+
+        if not active:
+            state = "stopped"
+        elif paused:
+            state = "paused"
+
+        stem = ICON_FOR.get(state, "yd-idle")
+        text = self.status_text(status, state, paused)
+        detail = self.detail_text(status, state, paused, active)
+        tooltip = "Яндекс.Диск: " + text + (f" · {detail}" if detail else "")
+
+        model = self.build_menu_model(status, state, active, paused)
+        sig = menu_signature(model)
+        if sig != self._menu_sig:
+            self._menu_sig = sig
+            self.icon.menu = self._to_menu(model)
+            self.icon.update_menu()
+
+        if stem != self._icon_stem:
+            self._icon_stem = stem
+            self.icon.icon = load_image(stem)
+        if tooltip != self._title:
+            self._title = tooltip
+            self.icon.title = tooltip
+
+        if state == "syncing":
+            self._cycle_max_transfers = max(self._cycle_max_transfers,
+                                            int(status.get("transfers") or 0))
+
+        finished = status.get("cycleFinished")
+        if finished and finished != self._last_finished:
+            if self._last_finished is not None:
+                ncfg = load_cfg().get("notify") or {}
+                if ncfg.get("done", True) and self._cycle_max_transfers > 0:
+                    notify("Яндекс.Диск", "Синхронизация завершена, изменения переданы.")
+                if ncfg.get("conflicts", True) and (status.get("conflictCount") or 0) > 0:
+                    last = (status.get("conflicts") or [{}])[-1]
+                    notify("Яндекс.Диск: конфликт",
+                           (last.get("message") or "подробности в меню «Конфликты»")[:200])
+            self._last_finished = finished
+            self._cycle_max_transfers = 0
+
+        if state != self.last_state:
+            if state == "error" and status.get("lastError"):
+                ncfg = load_cfg().get("notify") or {}
+                if ncfg.get("errors", True):
+                    notify("Яндекс.Диск: ошибка", (status.get("lastError") or "")[:200])
+            self.last_state = state
+        return True
+
+    # ---------- меню ----------
+
+    def _to_menu(self, model):
+        items = []
+        for entry in model:
+            kind = entry.get("type")
+            if kind == "separator":
+                items.append(Menu.SEPARATOR)
+                continue
+            if kind == "submenu":
+                items.append(MenuItem(entry.get("label", ""),
+                                      self._to_menu(entry.get("children") or [])))
+                continue
+            if kind == "check":
+                checked = bool(entry.get("checked"))
+                items.append(MenuItem(
+                    entry.get("label", ""),
+                    action=self._check_handler(entry),
+                    checked=_checked(checked),
+                ))
+                continue
+            action = entry.get("action")
+            items.append(MenuItem(
+                entry.get("label", ""),
+                action=self._item_handler(entry) if action else None,
+                enabled=bool(entry.get("enabled", True)),
+                default=bool(entry.get("default", False)),
+            ))
+        return Menu(*items)
+
+    def _item_handler(self, entry):
+        action = entry.get("action")
+
+        def handler(icon, item):
+            try:
+                action()
+            except Exception as exc:  # noqa: BLE001
+                log_tray(f"действие меню: {exc}")
+            self.refresh()
+
+        return handler
+
+    def _check_handler(self, entry):
+        action = entry.get("action")
+        current = bool(entry.get("checked"))
+
+        def handler(icon, item):
+            try:
+                action(not current)
+            except Exception as exc:  # noqa: BLE001
+                log_tray(f"действие меню: {exc}")
+            self.refresh()
+
+        return handler
+
+    def build_menu_model(self, status, state, active, paused):
+        items = []
+        items.append({"type": "item",
+                      "label": "Яндекс.Диск — " + self.status_text(status, state, paused),
+                      "enabled": False})
+        detail = self.detail_text(status, state, paused, active)
+        if detail:
+            items.append({"type": "item", "label": detail, "enabled": False})
+        items.append({"type": "item",
+                      "label": "Последняя: " + (fmt_time(status.get("lastOk")) or "ещё не было"),
+                      "enabled": False})
+        quota = status.get("quota") or {}
+        if quota.get("free"):
+            items.append({"type": "item",
+                          "label": "Свободно в облаке: " + fmt_bytes(quota["free"]),
+                          "enabled": False})
+        items.append({"type": "separator"})
+        items.append({"type": "item", "label": "Синхронизировать сейчас",
+                      "enabled": active, "action": self.on_sync_now})
+        items.append({"type": "item", "label": "Передать на другой ПК",
+                      "action": self.on_handoff})
+        if active:
+            items.append({"type": "item",
+                          "label": "Продолжить" if paused else "Пауза",
+                          "action": self.on_pause})
+        else:
+            items.append({"type": "item", "label": "Запустить службу",
+                          "action": self.on_start})
+        items.append({"type": "separator"})
+        items.append({"type": "submenu", "label": "Папки синхронизации",
+                      "children": self.folders_model()})
+        conflicts = status.get("conflicts") or []
+        conflict_count = status.get("conflictCount")
+        if conflict_count is None:
+            conflict_count = len(conflicts)
+        items.append({"type": "submenu",
+                      "label": f"Конфликты: {conflict_count}" if conflict_count else "Конфликты: нет",
+                      "children": self.conflicts_model(conflicts)})
+        skipped = self.skipped_rows()
+        items.append({"type": "submenu",
+                      "label": f"Пропущенные файлы: {len(skipped)}" if skipped else "Пропущенные файлы: нет",
+                      "children": self.skipped_model(skipped)})
+        items.append({"type": "item", "label": "Открыть папку синхронизации",
+                      "action": self.on_open_folder, "default": True})
+        items.append({"type": "item", "label": "Открыть журнал",
+                      "action": self.on_open_log})
+        items.append({"type": "item", "label": "Открыть Яндекс.Диск в браузере",
+                      "action": self.on_open_web})
+        items.append({"type": "separator"})
+        items.append({"type": "item", "label": "Настройки…", "action": self.on_settings})
+        items.append({"type": "item", "label": "Закрыть индикатор",
+                      "action": self.on_quit})
+        return items
+
+    def folders_model(self):
+        cfg = load_cfg()
+        selected = list(cfg.get("folders") or [])
+        names = sorted(set(selected) | set(self.cloud_dirs or []))
+        children = []
+        if self.folders_loading and not names:
+            children.append({"type": "item", "label": "Загружаю список…", "enabled": False})
+        for name in names:
+            children.append({
+                "type": "check",
+                "label": name,
+                "checked": name in selected,
+                "action": (lambda value, folder=name: self.on_folder_toggled(folder, value)),
+            })
+        if not names:
+            children.append({"type": "item", "label": "Папок нет", "enabled": False})
+        children.append({"type": "separator"})
+        children.append({"type": "item", "label": "Обновить список из облака",
+                         "action": self.load_cloud_dirs_async})
+        return children
+
+    def conflicts_model(self, conflicts):
+        children = []
+        if not conflicts:
+            children.append({"type": "item",
+                             "label": "за последний проход конфликтов нет",
+                             "enabled": False})
+            return children
+        for entry in conflicts[-20:]:
+            if not isinstance(entry, dict):
+                continue
+            folder = entry.get("folder") or ""
+            message = (entry.get("message") or "").replace("\n", " ")
+            label = f"{folder}: {message[:90]}" if folder else message[:100]
+            children.append({"type": "item", "label": label, "enabled": False})
+        return children
+
+    def skipped_rows(self):
+        data = read_json(SKIP, {})
+        rows = []
+        if isinstance(data, dict):
+            for folder, entries in data.items():
+                if isinstance(entries, list):
+                    for entry in entries:
+                        if isinstance(entry, dict) and entry.get("path"):
+                            rows.append((str(folder), entry))
+        return rows
+
+    def skipped_model(self, rows):
+        children = []
+        if not rows:
+            children.append({"type": "item", "label": "таких файлов нет", "enabled": False})
+            return children
+        for folder, entry in rows[:20]:
+            children.append({"type": "item",
+                             "label": f"{folder}: {entry.get('path')}"[:110],
+                             "enabled": False})
+        children.append({"type": "separator"})
+        children.append({"type": "item", "label": "Повторить все",
+                         "action": self.on_retry_skipped})
+        return children
+
+    # ---------- действия ----------
+
+    def on_activate(self):
+        self.on_open_folder()
+
+    def on_sync_now(self, *_):
+        wake_daemon()
+
+    def on_handoff(self, *_):
+        (FLAGS / "pause").unlink(missing_ok=True)
+        wake_daemon()
+        self.handoff_started = datetime.now().astimezone()
+        self.handoff_deadline = time.monotonic() + 3600
+        notify("Яндекс.Диск", "Синхронизирую изменения. Дождитесь уведомления о завершении.")
+        threading.Thread(target=self.watch_handoff, daemon=True).start()
+
+    def watch_handoff(self):
+        while time.monotonic() < self.handoff_deadline and not self._stop.is_set():
+            status = read_json(STATUS, {})
+            state = status.get("state") or "idle"
+            finished = status.get("cycleFinished")
+            if finished and self.handoff_started:
+                try:
+                    done = datetime.fromisoformat(finished)
+                except ValueError:
+                    done = None
+                if done and done >= self.handoff_started - timedelta(seconds=5) and state != "syncing":
+                    if state in ("error", "offline"):
+                        notify("Яндекс.Диск: передача",
+                               "Синхронизация завершилась с ошибкой — проверьте журнал.")
+                    else:
+                        notify("Яндекс.Диск",
+                               "Все изменения в облаке. Можно переключаться на другой ПК.")
+                    return
+            time.sleep(3)
+        notify("Яндекс.Диск", "Передача не завершилась за час. Проверьте статус в трее.")
+
+    def on_open_log(self, *_):
+        open_log()
+
+    def on_retry_skipped(self, *_):
+        write_json(SKIP, {})
+        self._skip_sig = None
+        wake_daemon()
+        notify("Яндекс.Диск", "Список пропущенных очищен, файлы будут проверены заново.")
+
+    def on_pause(self, *_):
+        FLAGS.mkdir(parents=True, exist_ok=True)
+        flag = FLAGS / "pause"
+        if flag.exists():
+            flag.unlink()
+            start_service()
+        else:
+            flag.write_text("1", encoding="utf-8")
+
+    def on_start(self, *_):
+        (FLAGS / "pause").unlink(missing_ok=True)
+        start_service()
+
+    def on_open_folder(self, *_):
+        cfg = load_cfg()
+        folder = Path(cfg.get("localRoot") or (HOME / "YandexDisk")).expanduser()
+        folder.mkdir(parents=True, exist_ok=True)
+        open_path(folder)
+
+    def on_open_web(self, *_):
+        open_path("https://disk.yandex.ru/client/disk")
+
+    def on_settings(self, *_):
+        platform.popen_script("yandex-rclone-tray", "--settings",
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              start_new_session=True)
+
+    def on_quit(self, *_):
+        self._stop.set()
+        self.icon.stop()
+
+    # ---------- папки ----------
+
+    def load_cloud_dirs_async(self):
+        if self.folders_loading:
+            return
+        self.folders_loading = True
+
+        def worker():
+            cfg = load_cfg()
+            remote = cfg.get("remote") or "yandex"
+            root = (cfg.get("remoteRoot") or "").strip("/")
+            target = f"{remote}:{root}" if root else f"{remote}:"
+            try:
+                res = subprocess.run([RCLONE, "lsf", target, "--dirs-only", "--max-depth", "1"],
+                                     capture_output=True, encoding="utf-8", errors="replace", timeout=90)
+                dirs = sorted({line.rstrip("/") for line in res.stdout.splitlines() if line.strip()})
+                error = "" if res.returncode == 0 else "не удалось получить список из облака"
+            except (OSError, subprocess.TimeoutExpired):
+                dirs, error = [], "не удалось получить список из облака"
+            self._cloud_dirs_loaded(dirs, error)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _cloud_dirs_loaded(self, dirs, error):
+        self.folders_loading = False
+        self.cloud_dirs = dirs
+        self.cloud_error = error
+        self.refresh()
+
+    def on_folder_toggled(self, name, value):
+        log_tray(f"папка «{name}» -> {'вкл' if value else 'выкл'}")
+        cfg = load_cfg()
+        folders = [f for f in (cfg.get("folders") or []) if f != name]
+        if value:
+            folders.append(name)
+        folders.sort()
+        if folders == list(cfg.get("folders") or []):
+            return
+        cfg["folders"] = folders
+        write_json(CONFIG, cfg)
+        wake_daemon()
+        notify("Яндекс.Диск", f"Папки обновлены: {len(folders)}. Изменения применятся со следующего прохода.")
+
+    # ---------- запуск ----------
+
+    def run(self):
+        self.icon.run()
+
+
+def main():
+    if "--settings" in sys.argv[1:]:
+        try:
+            from tray_settings import run_settings
+        except ImportError as exc:
+            print(f"не удалось открыть настройки: {exc}", file=sys.stderr)
+            platform.win_error("Яндекс.Диск", f"Не удалось открыть настройки: {exc}")
+            return 1
+        return run_settings()
+
+    if pystray is None:
+        print("pystray не установлен (pip install pystray)", file=sys.stderr)
+        return 1
+
+    STATE.mkdir(parents=True, exist_ok=True)
+    lock = platform.FileLock(LOCK)
+    if not lock.acquire():
+        print("индикатор уже запущен", file=sys.stderr)
+        return 1
+    try:
+        tray = Tray()
+        tray.run()
+    finally:
+        lock.release()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

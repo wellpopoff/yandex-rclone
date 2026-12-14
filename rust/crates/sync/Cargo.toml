@@ -1,0 +1,18 @@
+[package]
+name = "yandex-rclone-sync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "yandex-rclone-sync"
+path = "src/main.rs"
+
+[dependencies]
+yandex-rclone-core = { path = "../core" }
+anyhow.workspace = true
+fs2.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+signal-hook.workspace = true
+sha1 = "0.10"

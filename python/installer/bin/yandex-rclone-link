@@ -1,0 +1,875 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Публичные ссылки Яндекс.Диска для файлов и папок из Dolphin.
+
+Ставится вместе с yandex-rclone. Вызывается из сервисного меню Dolphin
+(см. ~/.local/share/kio/servicemenus/yandex-rclone-link.desktop), но может
+использоваться и вручную:
+
+    yandex-rclone-link --copy  ~/YandexDisk/Документы/отчёт.pdf
+    yandex-rclone-link --open  "file:///home/user/YandexDisk/Скриншоты/1.png"
+    yandex-rclone-link --unlink ~/YandexDisk/буфер
+
+Настройки берутся из ~/.config/yandex-rclone/config.json (блок "links"):
+
+    "links": {
+        "enabled": true,          # показывать пункт в меню Dolphin
+        "copyToClipboard": true,  # копировать ссылку в буфер обмена
+        "notify": true,           # показывать уведомление о результате
+        "autoUpload": true,       # загружать в облако, если файла там ещё нет
+        "remote": ""              # необязательно: OAuth-remote для ссылок
+    }
+
+Диагностика (проверяет remote, поддержку ссылок и тестовую публикацию):
+
+    yandex-rclone-link --diagnose
+"""
+
+from __future__ import annotations
+
+import argparse
+import yandex_rclone_platform as platform
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+
+HOME = Path.home()
+APP = "Яндекс.Диск"
+CONFIG_PATH = Path(os.environ.get("YANDEX_RCLONE_CONFIG") or platform.config_dir() / "config.json")
+STATE_DIR = platform.state_dir()
+STATUS_PATH = STATE_DIR / "status.json"
+LOG_PATH = STATE_DIR / "logs" / "link.log"
+RUNTIME_DIR = platform.state_dir() / "tmp"
+RCLONE_CONF = platform.rclone_config()
+PUBLIC_API = "https://cloud-api.yandex.net/v1/disk/public/resources"
+
+LINK_DEFAULTS = {
+    "enabled": True,
+    "copyToClipboard": True,
+    "notify": True,
+    "autoUpload": True,
+    "remote": "",
+}
+
+RCLONE_TIMEOUT = 120
+UPLOAD_TIMEOUT = 600
+DIR_UPLOAD_TIMEOUT = 3600
+DAEMON_WAIT = 30
+DIR_CONFIRM_FILES = 200
+DIR_CONFIRM_BYTES = 500 * 1024 * 1024
+ASSUME_YES = False
+
+
+class LinkError(Exception):
+    """Ошибка, которую показываем пользователю как есть."""
+
+
+# ---------- журнал и уведомления ----------
+
+def log(message: str) -> None:
+    try:
+        LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        if LOG_PATH.exists() and LOG_PATH.stat().st_size > 512 * 1024:
+            backup = LOG_PATH.with_suffix(".log.1")
+            try:
+                backup.unlink()
+            except OSError:
+                pass
+            LOG_PATH.replace(backup)
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        with LOG_PATH.open("a", encoding="utf-8") as fh:
+            fh.write(f"{stamp} {message}\n")
+    except OSError:
+        pass
+
+
+def have(program: str) -> bool:
+    return shutil.which(program) is not None
+
+
+def notify(title: str, body: str, urgency: str = "normal") -> None:
+    platform.notify(title, body, urgency=urgency, timeout=8000, icon="yandex-rclone")
+
+
+def gui_error(text: str) -> None:
+    if platform.IS_WINDOWS:
+        platform.win_error(APP, text)
+        return
+    if have("kdialog"):
+        cmd = ["kdialog", "--title", APP, "--error", text]
+    elif have("zenity"):
+        cmd = ["zenity", "--error", "--title", APP, "--text", text, "--width=520"]
+    else:
+        print(text, file=sys.stderr)
+        return
+    try:
+        subprocess.run(cmd, timeout=300, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        print(text, file=sys.stderr)
+
+
+def gui_confirm(text: str) -> bool:
+    if ASSUME_YES:
+        return True
+    if platform.IS_WINDOWS:
+        return platform.win_confirm(APP, text)
+    if have("kdialog"):
+        cmd = ["kdialog", "--title", APP, "--yesno", text]
+    elif have("zenity"):
+        cmd = ["zenity", "--question", "--title", APP, "--text", text, "--width=520"]
+    else:
+        try:
+            answer = input(f"{text} [y/N]: ")
+        except EOFError:
+            return False
+        return answer.strip().lower() in ("y", "yes", "д", "да")
+    try:
+        return subprocess.run(cmd, timeout=300, check=False).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def copy_to_clipboard(text: str) -> bool:
+    """Кладёт текст в буфер обмена (платформенная обёртка)."""
+    return platform.copy_to_clipboard(text)
+
+
+# ---------- конфигурация ----------
+
+def read_json(path: Path, default):
+    try:
+        with path.open(encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return default
+
+
+def load_config() -> dict:
+    raw = read_json(CONFIG_PATH, {})
+    if not isinstance(raw, dict):
+        raw = {}
+    links = raw.get("links")
+    if not isinstance(links, dict):
+        links = {}
+    cfg = dict(raw)
+    cfg["links"] = {**LINK_DEFAULTS, **{k: v for k, v in links.items() if k in LINK_DEFAULTS}}
+    return cfg
+
+
+def find_rclone() -> str:
+    """Возвращает путь к rclone или поднимает LinkError, если его нет."""
+    path = platform.find_rclone()
+    if path == "rclone":
+        raise LinkError("rclone не найден. Установите клиент Яндекс.Диска "
+                        "(yandex-rclone-install.run) или rclone.")
+    return path
+
+
+def last_line(text: str, fallback: str = "") -> str:
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    return lines[-1] if lines else fallback
+
+
+def explain_rclone_error(stage: str, text: str) -> str:
+    """Переводит ответ rclone/Яндекса в понятную причину."""
+    low = (text or "").lower()
+    if ("not supported" in low or "doesn't support" in low
+            or "unsupported" in low or "publiclink" in low):
+        return ("подключение не поддерживает публичные ссылки. Обычно это WebDAV — "
+                "для ссылок нужно OAuth-подключение (REST API).")
+    if ("403" in text or "forbidden" in low or "нет доступа" in low
+            or "access denied" in low or "permission denied" in low):
+        if stage == "publish":
+            return ("Яндекс запретил публикацию файла. Возможные причины: папка "
+                    "принадлежит другому владельцу (общая папка), файл лежит в "
+                    "«Приложения/…» или на аккаунте отключены внешние ссылки.")
+        if stage in ("upload", "mkdir"):
+            return ("нет прав на запись в эту папку: она общая и доступна только "
+                    "для чтения, либо владелец ограничил доступ.")
+        return "нет доступа к файлу (403 Forbidden)."
+    if ("not found" in low or "object not found" in low or "404" in text):
+        return "файл не найден в облаке."
+    if "unauthorized" in low or "401" in text:
+        return "доступ к облаку не подтверждён (401): переподключите Яндекс.Диск."
+    return ""
+
+
+def rclone(args: list[str], timeout: int = RCLONE_TIMEOUT,
+           stage: str = "") -> subprocess.CompletedProcess:
+    cmd = [find_rclone(), *args]
+    log("RUN " + " ".join(cmd))
+    try:
+        proc = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise LinkError(f"rclone не успел за {timeout} с: {exc}")
+    except OSError as exc:
+        raise LinkError(f"не удалось запустить rclone: {exc}")
+    if proc.returncode != 0:
+        text = (proc.stderr or proc.stdout or "").strip()
+        tail = last_line(text, f"код {proc.returncode}")
+        hint = explain_rclone_error(stage, text)
+        log(f"RC={proc.returncode} stage={stage} {tail}")
+        if hint:
+            raise LinkError(f"{hint}\n\nОтвет rclone: {tail[:300]}")
+        raise LinkError(tail[:300])
+    return proc
+
+
+_TYPES_CACHE: dict[str, str] | None = None
+
+
+def remote_types() -> dict[str, str]:
+    """Имена remote'ов и их типы из rclone.conf."""
+    global _TYPES_CACHE
+    if _TYPES_CACHE is not None:
+        return _TYPES_CACHE
+    types: dict[str, str] = {}
+    try:
+        proc = subprocess.run([find_rclone(), "config", "dump"],
+                              capture_output=True, encoding="utf-8", errors="replace", timeout=30)
+        if proc.returncode == 0:
+            data = json.loads(proc.stdout or "{}")
+            if isinstance(data, dict):
+                for name, value in data.items():
+                    if isinstance(value, dict):
+                        types[name] = str(value.get("type") or "")
+    except (OSError, ValueError, subprocess.TimeoutExpired, LinkError):
+        types = {}
+    _TYPES_CACHE = types
+    return types
+
+
+def pick_link_remote(cfg: dict) -> str:
+    """Выбирает remote, умеющий публичные ссылки (type = yandex)."""
+    types = remote_types()
+    links = cfg.get("links") or {}
+    explicit = str(links.get("remote") or "").strip().strip(":")
+    sync_remote = str(cfg.get("remote") or "yandex").strip(":") or "yandex"
+
+    if explicit:
+        kind = types.get(explicit)
+        if kind in (None, "yandex"):
+            return explicit
+        raise LinkError(
+            f"для ссылок указан remote «{explicit}» типа «{kind}», а нужен "
+            "OAuth-remote типа yandex (REST API).")
+
+    kind = types.get(sync_remote)
+    if kind == "yandex" or kind is None:
+        return sync_remote
+    for name, value in sorted(types.items()):
+        if value == "yandex":
+            log(f"LINK remote: {sync_remote} ({kind}) -> {name} (yandex)")
+            return name
+    raise LinkError(
+        f"публичные ссылки недоступны: синхронизация подключена через "
+        f"«{sync_remote}» (тип «{kind}»).\n"
+        "Ссылки умеет создавать только OAuth-подключение (REST API, type = yandex).\n"
+        "Запустите yandex-rclone-setup-oauth или укажите OAuth-remote в настройке "
+        "«Remote для ссылок».")
+
+
+def verify_public_link(url: str) -> tuple[bool, str]:
+    """Проверяет ссылку через публичный API Яндекса."""
+    api = PUBLIC_API + "?public_key=" + urllib.parse.quote(url, safe="")
+    request = urllib.request.Request(
+        api, headers={"User-Agent": "yandex-rclone-link/1.1"})
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            status = getattr(response, "status", 200)
+            return status == 200, f"HTTP {status}"
+    except urllib.error.HTTPError as exc:
+        if exc.code == 403:
+            return False, ("Яндекс отдал ссылку, но закрывает к ней доступ (403). "
+                           "Обычно это запрет внешних ссылок на аккаунте или в "
+                           "организации Яндекс 360.")
+        if exc.code == 404:
+            return False, "ссылка не открывается: публикация не применилась (404)."
+        return False, f"HTTP {exc.code}"
+    except Exception as exc:  # noqa: BLE001 - сетевая проверка не обязательна
+        log(f"VERIFY skip: {exc}")
+        return True, f"проверка недоступна: {exc}"
+
+
+
+
+# ---------- сопоставление путей ----------
+
+def glob_to_regex(pattern: str) -> re.Pattern:
+    """Переводит glob rclone в регулярное выражение."""
+    out = []
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "*":
+            if i + 1 < n and pattern[i + 1] == "*":
+                i += 2
+                if i < n and pattern[i] == "/":
+                    i += 1
+                    out.append("(?:.*/)?")
+                else:
+                    out.append(".*")
+                continue
+            out.append("[^/]*")
+        elif ch == "?":
+            out.append("[^/]")
+        elif ch == "[":
+            j = i + 1
+            if j < n and pattern[j] in ("!", "^"):
+                j += 1
+            if j < n and pattern[j] == "]":
+                j += 1
+            while j < n and pattern[j] != "]":
+                j += 1
+            if j < n:
+                body = pattern[i + 1:j]
+                if body[:1] in ("!", "^"):
+                    body = "^" + body[1:]
+                out.append("[" + body + "]")
+                i = j
+            else:
+                out.append(re.escape(ch))
+        else:
+            out.append(re.escape(ch))
+        i += 1
+    return re.compile("^" + "".join(out) + "$")
+
+
+_EXCLUDE_CACHE: dict[str, re.Pattern] = {}
+
+
+def excluded_by(rel_path: str, patterns: list[str]) -> str | None:
+    """Возвращает шаблон, под который попал файл, или None."""
+    name = rel_path.rsplit("/", 1)[-1]
+    for pattern in patterns:
+        pattern = str(pattern).strip()
+        if not pattern:
+            continue
+        regex = _EXCLUDE_CACHE.get(pattern)
+        if regex is None:
+            regex = glob_to_regex(pattern)
+            _EXCLUDE_CACHE[pattern] = regex
+        target = rel_path if ("/" in pattern or "**" in pattern) else name
+        if regex.match(target):
+            return pattern
+    return None
+
+
+def local_to_remote(path: Path, cfg: dict, remote_name: str = "") -> dict:
+    """local path -> remote spec + folder + relative path."""
+    local_root = Path(str(cfg.get("localRoot") or "")).expanduser()
+    if not str(local_root):
+        raise LinkError("в настройках не указан локальный каталог синхронизации")
+    try:
+        root = local_root.resolve()
+    except OSError:
+        root = local_root
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path
+    try:
+        rel = resolved.relative_to(root)
+    except ValueError:
+        raise LinkError(f"«{path.name}» вне папки синхронизации\n{root}")
+
+    rel_posix = rel.as_posix()
+    if rel_posix == ".":
+        raise LinkError("нельзя опубликовать корень синхронизации — выберите папку внутри")
+
+    folders = [str(f).strip("/") for f in (cfg.get("folders") or []) if str(f).strip("/")]
+    # самая длинная подходящая папка (на случай вложенных настроек)
+    matches = [f for f in folders if rel_posix == f or rel_posix.startswith(f + "/")]
+    if not matches:
+        raise LinkError("эта папка не синхронизируется с Яндекс.Диском.\n"
+                        "Добавьте её в настройках виджета «Яндекс.Диск».")
+    folder = max(matches, key=len)
+    inside = rel_posix[len(folder):].lstrip("/")
+
+    remote_name = (remote_name or str(cfg.get("remote") or "yandex")).strip(":") or "yandex"
+    remote_root = str(cfg.get("remoteRoot") or "").strip("/")
+    remote_path = "/".join(part for part in (remote_root, folder, inside) if part)
+    spec = f"{remote_name}:{remote_path}"
+    return {
+        "folder": folder,
+        "relative": inside or ".",
+        "remote": spec,
+        "is_dir": resolved.is_dir(),
+        "local": resolved,
+        "sync_relative": inside or "",
+    }
+
+
+# ---------- rclone-операции ----------
+
+def cloud_stat(spec: str) -> dict | None:
+    proc = subprocess.run([find_rclone(), "lsjson", "--stat", spec],
+                          capture_output=True, encoding="utf-8", errors="replace", timeout=RCLONE_TIMEOUT)
+    if proc.returncode == 0:
+        try:
+            data = json.loads(proc.stdout)
+        except ValueError:
+            return None
+        return data if isinstance(data, dict) else None
+    text = (proc.stderr or proc.stdout or "").strip()
+    low = text.lower()
+    if "not found" in low or "404" in text or "doesn't exist" in low:
+        return None
+    hint = explain_rclone_error("stat", text)
+    if hint:
+        log(f"STAT failed: {last_line(text)}")
+        raise LinkError(f"{hint}\n\nОтвет rclone: {last_line(text)[:300]}")
+    return None
+
+
+def wait_for_daemon(folder: str, timeout: int = DAEMON_WAIT) -> None:
+    """Ждёт, пока демон закончит проход по этой же папке (не дольше timeout)."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        status = read_json(STATUS_PATH, {})
+        if not isinstance(status, dict):
+            return
+        if status.get("state") != "syncing":
+            return
+        current = status.get("folder")
+        if current and current != folder:
+            return
+        time.sleep(1)
+
+
+def mkdir_parent(spec: str) -> None:
+    parent = spec.rsplit("/", 1)[0]
+    if parent.endswith(":"):
+        return
+    try:
+        rclone(["mkdir", parent], timeout=RCLONE_TIMEOUT, stage="mkdir")
+    except LinkError:
+        pass  # папка уже есть или появится при копировании
+
+
+def upload(local: Path, spec: str, is_dir: bool, cfg: dict) -> None:
+    notify(APP, f"Загружаю в облако: {local.name}…")
+    log(f"UPLOAD {local} -> {spec}")
+    if is_dir:
+        files = 0
+        size = 0
+        for root, _dirs, names in os.walk(local):
+            for name in names:
+                try:
+                    size += (Path(root) / name).stat().st_size
+                except OSError:
+                    continue
+                files += 1
+                if files > DIR_CONFIRM_FILES and size > DIR_CONFIRM_BYTES:
+                    break
+            if files > DIR_CONFIRM_FILES and size > DIR_CONFIRM_BYTES:
+                break
+        if files > DIR_CONFIRM_FILES or size > DIR_CONFIRM_BYTES:
+            human = f"{files} файлов, {size / (1024 ** 3):.2f} ГБ"
+            if not gui_confirm(f"Папки «{local.name}» ещё нет в облаке.\n"
+                               f"Загрузить её целиком ({human})?"):
+                raise LinkError("загрузка отменена")
+        args = ["copy", str(local), spec, "--stats-one-line", "--log-level", "ERROR"]
+        excludes = [str(p) for p in (cfg.get("excludes") or []) if str(p).strip()]
+        if excludes:
+            args += ["--exclude", excludes[0]]
+            for pattern in excludes[1:]:
+                args += ["--exclude", pattern]
+        rclone(args, timeout=DIR_UPLOAD_TIMEOUT, stage="upload")
+    else:
+        mkdir_parent(spec)
+        rclone(["copyto", str(local), spec, "--stats-one-line", "--log-level", "ERROR"],
+               timeout=UPLOAD_TIMEOUT, stage="upload")
+
+
+def publish(spec: str, is_dir: bool) -> str:
+    target = spec + "/" if is_dir and not spec.endswith("/") else spec
+    proc = rclone(["link", target], timeout=RCLONE_TIMEOUT, stage="publish")
+    lines = [line.strip() for line in (proc.stdout or "").splitlines() if line.strip()]
+    if not lines:
+        raise LinkError("Яндекс.Диск не вернул ссылку")
+    url = lines[-1]
+    if not url.startswith("http"):
+        raise LinkError(f"неожиданный ответ Яндекс.Диска: {url[:120]}")
+    return url
+
+
+def unpublish(spec: str, is_dir: bool) -> None:
+    target = spec + "/" if is_dir and not spec.endswith("/") else spec
+    proc = subprocess.run([find_rclone(), "link", "--unlink", target],
+                          capture_output=True, encoding="utf-8", errors="replace", timeout=RCLONE_TIMEOUT)
+    if proc.returncode == 0:
+        return
+    details = ((proc.stderr or "") + (proc.stdout or "")).strip()
+    # rclone после успешного unpublish может вернуть ошибку "no link path received"
+    if "no link path received" in details or "couldn't create public link" in details:
+        return
+    tail = details.splitlines()[-1] if details else f"код {proc.returncode}"
+    raise LinkError(tail[:300])
+
+
+def is_stale_stat(stat: dict, local: Path) -> bool:
+    """Локальная копия новее/другого размера, чем облачная."""
+    try:
+        local_stat = local.stat()
+    except OSError:
+        return False
+    remote_size = stat.get("Size")
+    if remote_size is not None and int(remote_size) != local_stat.st_size:
+        return True
+    remote_mod = None
+    mod = stat.get("ModTime")
+    if isinstance(mod, str):
+        try:
+            remote_mod = datetime.fromisoformat(mod.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            remote_mod = None
+    return remote_mod is not None and local_stat.st_mtime > remote_mod + 3
+
+
+# ---------- блокировка ----------
+
+class PathLock:
+    def __init__(self, key: str):
+        digest = hashlib.sha1(key.encode("utf-8", "surrogateescape")).hexdigest()[:16]
+        RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+        self.path = RUNTIME_DIR / f"{digest}.lock"
+        self.lock = None
+
+    def __enter__(self):
+        self.lock = platform.FileLock(self.path)
+        if not self.lock.acquire():
+            raise LinkError("этот файл уже обрабатывается — подождите пару секунд")
+        return self
+
+    def __exit__(self, *exc):
+        if self.lock is not None:
+            self.lock.release()
+
+
+# ---------- разбор аргументов Dolphin ----------
+
+def normalize_argument(value: str) -> Path:
+    text = value.strip()
+    if text.startswith("file://"):
+        parsed = urllib.parse.urlparse(text)
+        path = urllib.parse.unquote(parsed.path)
+        if parsed.netloc and parsed.netloc not in ("localhost",):
+            path = f"//{parsed.netloc}{path}"
+        return Path(path)
+    return Path(os.path.expanduser(text))
+
+
+def describe(local: Path) -> str:
+    return local.name or str(local)
+
+
+# ---------- основная логика ----------
+
+def handle(path: Path, mode: str, cfg: dict, remote_name: str = "") -> tuple[str, str, bool]:
+    """Возвращает (ссылка, имя, была_загрузка)."""
+    if not path.exists():
+        raise LinkError(f"файл не найден: {path}")
+    info = local_to_remote(path, cfg, remote_name)
+    is_dir = info["is_dir"]
+    local = info["local"]
+
+    if info["sync_relative"]:
+        pattern = excluded_by(info["sync_relative"], cfg.get("excludes") or [])
+        if pattern:
+            raise LinkError(f"«{describe(local)}» исключён из синхронизации "
+                            f"(шаблон {pattern}) — ссылку создать нельзя")
+
+    with PathLock(str(info["remote"])):
+        wait_for_daemon(info["folder"])
+        uploaded = False
+        if mode == "unlink":
+            unpublish(info["remote"], is_dir)
+            return "", describe(local), False
+
+        auto_upload = bool(cfg["links"].get("autoUpload", True))
+        stat = cloud_stat(info["remote"])
+        if stat is None:
+            if not auto_upload:
+                raise LinkError(f"«{describe(local)}» ещё нет в облаке — "
+                                "подождите прохода синхронизации или включите "
+                                "автозагрузку в настройках «Яндекс.Диск»")
+            upload(local, info["remote"], is_dir, cfg)
+            uploaded = True
+        elif auto_upload and not is_dir and is_stale_stat(stat, local):
+            upload(local, info["remote"], is_dir, cfg)
+            uploaded = True
+
+        url = publish(info["remote"], is_dir)
+        return url, describe(local), uploaded
+
+
+def pick_path(kind: str, cfg: dict) -> Path | None:
+    """Диалог выбора файла/папки для запасного способа."""
+    start = Path(str(cfg.get("localRoot") or HOME)).expanduser()
+    if not start.exists():
+        start = HOME
+    if platform.IS_WINDOWS:
+        chosen = (platform.win_folder_dialog(APP, str(start)) if kind == "dir"
+                  else platform.win_file_dialog(APP, str(start)))
+        return Path(chosen) if chosen else None
+    if have("kdialog"):
+        if kind == "dir":
+            cmd = ["kdialog", "--title", APP, "--getexistingdirectory", str(start)]
+        else:
+            cmd = ["kdialog", "--title", APP, "--getopenfilename", str(start)]
+    elif have("zenity"):
+        if kind == "dir":
+            cmd = ["zenity", "--file-selection", "--directory",
+                   "--title", APP, f"--filename={start}/"]
+        else:
+            cmd = ["zenity", "--file-selection", "--title", APP,
+                   f"--filename={start}/"]
+    else:
+        raise LinkError("нет kdialog/zenity для выбора файла — установите kdialog")
+    try:
+        proc = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=600)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise LinkError(f"не удалось открыть диалог: {exc}")
+    path = (proc.stdout or "").strip()
+    if proc.returncode != 0 or not path:
+        return None
+    return Path(path)
+
+
+def diagnose(raw_paths: list[str], cfg: dict) -> int:
+    """Проверяет remote, поддержку ссылок и тестовую публикацию."""
+    print("== Яндекс.Диск: диагностика ссылок ==")
+    print("настройки  :", CONFIG_PATH,
+          "(найдены)" if CONFIG_PATH.exists() else "(НЕТ)")
+    try:
+        print("rclone     :", find_rclone())
+    except LinkError as exc:
+        print("rclone     : не найден —", exc)
+        return 1
+    print("rclone.conf:", RCLONE_CONF,
+          "(найден)" if RCLONE_CONF.exists() else "(НЕТ)")
+    print("localRoot  :", cfg.get("localRoot") or "(не задан)")
+    print("папки      :", ", ".join(cfg.get("folders") or []) or "(не выбраны)")
+
+    types = remote_types()
+    print("remote'ы   :")
+    if types:
+        for name, kind in sorted(types.items()):
+            print(f"  {name}: {kind}")
+    else:
+        print("  (список получить не удалось)")
+
+    try:
+        remote = pick_link_remote(cfg)
+    except LinkError as exc:
+        print("ссылки     : НЕДОСТУПНЫ —", str(exc).replace("\n", " "))
+        return 1
+    print("remote ссылок:", remote)
+
+    try:
+        proc = rclone(["backend", "features", remote + ":"], timeout=60)
+        try:
+            features = (json.loads(proc.stdout or "{}").get("Features") or {})
+            print("PublicLink :", features.get("PublicLink"))
+        except ValueError:
+            print("PublicLink : не удалось разобрать ответ")
+    except LinkError as exc:
+        print("PublicLink : проверить не удалось —", str(exc).splitlines()[0])
+    print()
+
+    problems = 0
+    for raw in raw_paths:
+        path = normalize_argument(raw)
+        print("путь:", path)
+        try:
+            info = local_to_remote(path, cfg, remote)
+            kind = "папка" if info["is_dir"] else "файл"
+            print(f"  -> {info['remote']} ({kind})")
+            stat = cloud_stat(info["remote"])
+            print("  в облаке:", "да" if stat else "нет")
+            if stat is None:
+                problems += 1
+        except LinkError as exc:
+            print("  ошибка:", str(exc).splitlines()[0])
+            problems += 1
+    print()
+
+    print("== тестовая публикация в корне диска ==")
+    spec = f"{remote}:__rclone_link_test__.txt"
+    handle, tmp_name = tempfile.mkstemp(prefix="rclone-link-", suffix=".txt")
+    os.close(handle)
+    tmp = Path(tmp_name)
+    ok = False
+    try:
+        tmp.write_text("yandex-rclone-link test\n", encoding="utf-8")
+        try:
+            rclone(["copyto", str(tmp), spec, "--log-level", "ERROR"],
+                   timeout=120, stage="upload")
+            print("1. загрузка  : ok")
+        except LinkError as exc:
+            print("1. загрузка  : ОШИБКА —", str(exc).replace("\n", " "))
+            return 1
+        try:
+            url = publish(spec, False)
+            print("2. ссылка    :", url)
+        except LinkError as exc:
+            print("2. публикация: ОШИБКА —", str(exc).replace("\n", " "))
+            return 1
+        good, info_text = verify_public_link(url)
+        print("3. проверка  :", "ok" if good else "ОШИБКА", "—", info_text)
+        ok = good
+    finally:
+        try:
+            unpublish(spec, False)
+        except LinkError:
+            pass
+        try:
+            rclone(["deletefile", spec], timeout=60)
+        except LinkError:
+            pass
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+    print()
+    if ok and problems == 0:
+        print("Итог: ссылки работают.")
+        return 0
+    print("Итог: есть проблемы — см. сообщения выше.")
+    return 1
+
+
+def main() -> int:
+    log("START " + " ".join(sys.argv[1:]))
+    parser = argparse.ArgumentParser(
+        description="Публичная ссылка Яндекс.Диска для файла или папки")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--copy", action="store_true",
+                       help="создать ссылку и скопировать её в буфер (по умолчанию)")
+    group.add_argument("--open", action="store_true",
+                       help="создать ссылку и открыть её в браузере")
+    group.add_argument("--unlink", action="store_true",
+                       help="отменить публикацию")
+    group.add_argument("--pick-file", action="store_true",
+                       help="выбрать файл в диалоге и получить ссылку")
+    group.add_argument("--pick-dir", action="store_true",
+                       help="выбрать папку в диалоге и получить ссылку")
+    parser.add_argument("--diagnose", action="store_true",
+                        help="проверить настройки, remote и тестовую публикацию")
+    parser.add_argument("--yes", "-y", action="store_true",
+                        help="не задавать вопросов (для скриптов)")
+    parser.add_argument("paths", nargs="*", help="файлы или папки")
+    args = parser.parse_args()
+
+    mode = "open" if args.open else "unlink" if args.unlink else "copy"
+    global ASSUME_YES
+    ASSUME_YES = bool(args.yes)
+    cfg = load_config()
+
+    if args.diagnose:
+        return diagnose(args.paths, cfg)
+
+    pick = "file" if args.pick_file else "dir" if args.pick_dir else ""
+    if pick:
+        chosen = pick_path(pick, cfg)
+        if chosen is None:
+            return 2
+        paths = [chosen]
+    elif args.paths:
+        paths = [normalize_argument(item) for item in args.paths]
+    else:
+        parser.error("укажите файл или папку (или запустите с --diagnose)")
+    try:
+        remote_name = pick_link_remote(cfg)
+    except LinkError as exc:
+        gui_error(str(exc))
+        return 1
+
+    if mode == "unlink":
+        names = ", ".join(describe(p) for p in paths[:5])
+        suffix = " и другие" if len(paths) > 5 else ""
+        if not gui_confirm(f"Отменить публикацию: {names}{suffix}?\n\n"
+                           "Ссылка перестанет работать у всех, кому её отправили."):
+            log("UNLINK cancelled")
+            return 2
+
+    links: list[str] = []
+    errors: list[str] = []
+    uploaded_names: list[str] = []
+
+    for path in paths:
+        try:
+            url, _name, uploaded = handle(path, mode, cfg, remote_name)
+            if url:
+                links.append(url)
+            if uploaded:
+                uploaded_names.append(describe(path))
+        except LinkError as exc:
+            errors.append(f"{describe(path)}: {exc}")
+        except Exception as exc:  # noqa: BLE001 - показываем пользователю
+            log(f"ERROR {path}: {exc!r}")
+            errors.append(f"{describe(path)}: {exc}")
+
+    if mode != "unlink" and links:
+        verified: list[str] = []
+        for url in links:
+            good, info_text = verify_public_link(url)
+            log(f"VERIFY {url} -> {good} {info_text}")
+            if good:
+                verified.append(url)
+            else:
+                errors.append(f"{url}\n  {info_text}")
+        links = verified
+
+    if mode == "unlink":
+        if errors:
+            gui_error("Не удалось отменить публикацию:\n\n" + "\n".join(errors[:8]))
+            return 1
+        if cfg["links"].get("notify", True):
+            notify(APP, "Публикация отменена. Ссылка больше не работает.")
+        print("ok")
+        return 0
+
+    if links:
+        joined = "\n".join(links)
+        copied = False
+        if cfg["links"].get("copyToClipboard", True):
+            copied = copy_to_clipboard(joined)
+        if cfg["links"].get("notify", True):
+            title = "Ссылка скопирована" if copied else "Ссылка создана"
+            if uploaded_names:
+                title += " · загружено в облако"
+            body = joined if len(links) == 1 else f"{len(links)} ссылок скопировано"
+            notify(title, body)
+        if mode == "open":
+            platform.open_path(links[0])
+        for url in links:
+            print(url)
+
+    if errors:
+        gui_error("Не удалось получить ссылку:\n\n" + "\n".join(errors[:8]))
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except LinkError as exc:
+        gui_error(str(exc))
+        sys.exit(1)

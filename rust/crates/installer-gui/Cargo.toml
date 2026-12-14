@@ -1,0 +1,16 @@
+[package]
+name = "yandex-rclone-installer-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "yandex-rclone-installer-gui"
+path = "src/main.rs"
+
+[dependencies]
+yandex-rclone-core = { path = "../core" }
+yandex-rclone-setup = { path = "../setup" }
+anyhow.workspace = true
+serde_json.workspace = true
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "clipboard", "wayland", "x11"] }

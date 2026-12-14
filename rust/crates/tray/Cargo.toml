@@ -1,0 +1,24 @@
+[package]
+name = "yandex-rclone-tray"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "yandex-rclone-tray"
+path = "src/main.rs"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+yandex-rclone-core = { path = "../core" }
+anyhow.workspace = true
+serde_json.workspace = true
+ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
+
+[target.'cfg(windows)'.dependencies]
+yandex-rclone-core = { path = "../core" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+yandex-rclone-core = { path = "../core" }
+tray-icon = { version = "0.28", default-features = false }
+winit = "0.30"
+image = { version = "0.25", default-features = false, features = ["png"] }

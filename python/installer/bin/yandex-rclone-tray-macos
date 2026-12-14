@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""yandex-rclone-tray-macos — индикатор Яндекс.Диска в menu bar macOS.
+
+Аналог Linux-трея, но на ``rumps`` (NSStatusBar). Тонкий клиент над
+``yandex-rclone-control``: состояние читается из ``control status --brief``,
+действия выполняются командами control. Это не дублирует логику демона.
+
+Иконки — PNG (SVG → PNG готовятся на этапе сборки): yd-idle/yd-sync/
+yd-paused/yd-error. Если PNG нет, показывается текстовый заголовок.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+try:
+    import rumps
+except ImportError:  # без rumps трей не запустить
+    sys.stderr.write("rumps не установлен: pip install rumps\n")
+    raise SystemExit(1)
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import yandex_rclone_platform as platform  # noqa: E402
+
+CONTROL = Path(__file__).resolve().with_name("yandex-rclone-control")
+STATE = platform.state_dir()
+CLOUD_CACHE = STATE / "cloud-folders.json"
+ICONS = platform.share_dir() / "icons"
+LOCK = STATE / "tray.lock"
+
+STATE_TEXT = {
+    "idle": "Ожидание изменений",
+    "syncing": "Синхронизация",
+    "paused": "Пауза",
+    "error": "Ошибка",
+    "offline": "Нет связи с облаком",
+    "stopped": "Служба остановлена",
+}
+
+ICON_FOR = {
+    "idle": "yd-idle.png",
+    "syncing": "yd-sync.png",
+    "paused": "yd-paused.png",
+    "error": "yd-error.png",
+    "offline": "yd-error.png",
+    "stopped": "yd-paused.png",
+}
+
+APP_TITLE = "Яндекс.Диск"
+PY = sys.executable or "python3"
+
+
+def control(*args: str, timeout: int = 40) -> dict:
+    """Вызывает yandex-rclone-control и разбирает последнюю JSON-строку."""
+    try:
+        res = subprocess.run([PY, str(CONTROL), *args],
+                             capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    for line in reversed((res.stdout or "").splitlines()):
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                return json.loads(line)
+            except ValueError:
+                continue
+    return {}
+
+
+def read_json(path: Path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+class TrayApp(rumps.App):
+    def __init__(self):
+        super().__init__(APP_TITLE, title=APP_TITLE, quit_button=None)
+        self._brief: dict = {}
+        self._folder_keys: list[str] = []
+        self._lock = platform.FileLock(LOCK)
+        if not self._lock.acquire():
+            sys.stderr.write("трей уже запущен\n")
+            raise SystemExit(0)
+
+        self.status_item = rumps.MenuItem("Загрузка…")
+        self.sync_item = rumps.MenuItem("Синхронизировать сейчас", callback=self.on_sync)
+        self.pause_item = rumps.MenuItem("Пауза", callback=self.on_toggle_pause)
+        self.start_item = rumps.MenuItem("Запустить службу", callback=self.on_start)
+        self.folders_menu = rumps.MenuItem("Папки")
+        self.refresh_item = rumps.MenuItem("Обновить список из облака",
+                                           callback=self.on_refresh_folders)
+        self.open_folder_item = rumps.MenuItem("Открыть папку", callback=self.on_open_folder)
+        self.log_item = rumps.MenuItem("Журнал", callback=self.on_open_log)
+        self.settings_item = rumps.MenuItem("Настройки…", callback=self.on_settings)
+        self.quit_item = rumps.MenuItem("Выход", callback=self.on_quit)
+
+        self.folders_menu.add(self.refresh_item)
+        self.menu = [
+            self.status_item,
+            None,
+            self.sync_item,
+            self.pause_item,
+            self.start_item,
+            None,
+            self.folders_menu,
+            self.open_folder_item,
+            self.log_item,
+            self.settings_item,
+            None,
+            self.quit_item,
+        ]
+
+        self.timer = rumps.Timer(self.refresh, 5)
+        self.timer.start()
+        try:
+            self.refresh()
+        except Exception:  # noqa: BLE001
+            pass
+
+    # ---- состояние ----
+    def _set_icon(self, state: str) -> None:
+        path = ICONS / ICON_FOR.get(state, ICON_FOR["idle"])
+        try:
+            if path.exists():
+                self.icon = str(path)
+                self.title = ""
+                return
+        except Exception:  # noqa: BLE001
+            pass
+        self.icon = None
+        self.title = "Я.Диск"
+
+    def refresh(self, _sender=None) -> None:
+        brief = control("status", "--brief")
+        if not brief.get("ok"):
+            self._set_icon("error")
+            self.status_item.title = "Нет ответа от yandex-rclone-control"
+            return
+        self._brief = brief
+        state = brief.get("state") or "idle"
+        self._set_icon(state)
+
+        text = brief.get("stateText") or STATE_TEXT.get(state, state)
+        detail = brief.get("detail") or ""
+        if detail and state not in ("idle",):
+            text = f"{text} · {detail}"
+        self.status_item.title = text
+
+        paused = bool(brief.get("paused"))
+        active = bool(brief.get("active"))
+        self.pause_item.title = "Продолжить" if paused else "Пауза"
+        self.start_item.set_callback(None if active else self.on_start)
+
+        self._rebuild_folders(brief.get("folders") or [])
+
+    def _rebuild_folders(self, enabled_folders) -> None:
+        enabled = set(enabled_folders)
+        cloud = read_json(CLOUD_CACHE, [])
+        if not isinstance(cloud, list) or not cloud:
+            cloud = sorted(enabled)
+        folders = sorted({str(f) for f in cloud if str(f).strip()})
+        if not folders:
+            folders = sorted(enabled)
+
+        for key in self._folder_keys:
+            try:
+                del self.folders_menu[key]
+            except (KeyError, TypeError):
+                pass
+        self._folder_keys = []
+
+        if not folders:
+            self.folders_menu.add(rumps.MenuItem("(нет папок)"))
+            return
+        for name in folders:
+            item = rumps.MenuItem(name, callback=self._folder_callback(name))
+            item.state = 1 if name in enabled else 0
+            self.folders_menu.add(item)
+            self._folder_keys.append(name)
+
+    def _folder_callback(self, name: str):
+        def handler(_sender=None):
+            enabled = name in set(self._brief.get("folders") or [])
+            control("set-folder", name, "off" if enabled else "on")
+            self.refresh()
+        return handler
+
+    # ---- действия ----
+    def on_sync(self, _sender=None) -> None:
+        control("sync")
+        self.refresh()
+
+    def on_toggle_pause(self, _sender=None) -> None:
+        if self._brief.get("paused"):
+            control("resume")
+        else:
+            control("pause")
+        self.refresh()
+
+    def on_start(self, _sender=None) -> None:
+        control("start")
+        self.refresh()
+
+    def on_refresh_folders(self, _sender=None) -> None:
+        control("refresh-folders", timeout=600)
+        self.refresh()
+
+    def on_open_folder(self, _sender=None) -> None:
+        control("open-folder")
+
+    def on_open_log(self, _sender=None) -> None:
+        control("open-log")
+
+    def on_settings(self, _sender=None) -> None:
+        control("settings")
+
+    def on_quit(self, _sender=None) -> None:
+        self._lock.release()
+        rumps.quit_application()
+
+
+def main(argv) -> int:
+    if "--version" in argv:
+        print("yandex-rclone-tray-macos")
+        return 0
+    TrayApp().run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,22 @@
+[package]
+name = "yandex-rclone-setup"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "yandex_rclone_setup"
+path = "src/lib.rs"
+
+[[bin]]
+name = "yandex-rclone-setup-oauth"
+path = "src/bin/yandex-rclone-setup-oauth.rs"
+
+[[bin]]
+name = "yandex-rclone-setup-webdav"
+path = "src/bin/yandex-rclone-setup-webdav.rs"
+
+[dependencies]
+yandex-rclone-core = { path = "../core" }
+anyhow.workspace = true
+serde_json.workspace = true

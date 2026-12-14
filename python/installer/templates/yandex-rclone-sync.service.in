@@ -1,0 +1,18 @@
+[Unit]
+Description=Yandex.Disk two-way sync via rclone bisync
+Documentation=file://%h/.config/yandex-rclone/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h
+Environment=PYTHONUNBUFFERED=1
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=@PYTHON@ %h/.local/bin/yandex-rclone-sync
+Restart=on-failure
+RestartSec=10
+Nice=10
+
+[Install]
+WantedBy=default.target

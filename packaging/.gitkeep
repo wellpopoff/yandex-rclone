@@ -1,0 +1,8 @@
+# Артефакты релизов (не коммитятся).
+#
+# Сюда складываются собранные установщики:
+#   packaging/yandex-rclone-install-<версия>.run
+#   packaging/YandexDiskRclone-Setup-<версия>.exe
+#   packaging/rust/yandex-rclone-install-rust-<версия>.run
+#
+# SHA256SUMS для них — packaging/SHA256SUMS.
