@@ -18,7 +18,7 @@ set -- ${ARGS[@]+"${ARGS[@]}"}
 
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$SRC/../.." && pwd)"
-OUT="${1:-$REPO/packaging/yandex-rclone-install-2.0.8.run}"
+OUT="${1:-$REPO/packaging/yandex-rclone-install-2.0.9.run}"
 mkdir -p "$(dirname "$OUT")"
 MARKER="__YANDEX_RCLONE_PAYLOAD__"
 
