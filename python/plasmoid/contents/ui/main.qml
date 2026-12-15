@@ -52,6 +52,21 @@ PlasmoidItem {
         return Qt.resolvedUrl("../icons/" + file);
     }
 
+    // Цвет акцентной точки на иконке состояния (совпадает с цветом в SVG).
+    readonly property color stateAccent: {
+        var state = status.state;
+        if (state === "error" || state === "offline") {
+            return "#e01b24";
+        }
+        if (state === "syncing") {
+            return "#fc3f1d";
+        }
+        if (state === "paused" || state === "stopped") {
+            return "#9aa0a6";
+        }
+        return "#2ec27e";
+    }
+
     readonly property var allFolders: {
         var selected = status.folders || [];
         var cloud = root.cloudFolders || [];
@@ -516,12 +531,11 @@ PlasmoidItem {
         onClicked: root.expanded = !root.expanded
 
         // Kirigami.Icon с file://-URL в Plasma 6.8 показывает белую заглушку,
-        // поэтому рисуем SVG напрямую через Image (он корректно грузит файл).
-        Image {
+        // поэтому рисуем SVG напрямую (StatusIcon: Image + перекраска контура).
+        StatusIcon {
             anchors.fill: parent
             source: root.iconUrl
-            fillMode: Image.PreserveAspectFit
-            smooth: true
+            accent: root.stateAccent
             opacity: compact.containsMouse ? 0.8 : 1.0
         }
     }
@@ -572,12 +586,11 @@ PlasmoidItem {
                                 Layout.fillWidth: true
                                 spacing: Kirigami.Units.smallSpacing
 
-                                Image {
+                                StatusIcon {
                                     Layout.preferredWidth: Kirigami.Units.iconSizes.medium
                                     Layout.preferredHeight: Kirigami.Units.iconSizes.medium
                                     source: root.iconUrl
-                                    fillMode: Image.PreserveAspectFit
-                                    smooth: true
+                                    accent: root.stateAccent
                                 }
 
                                 ColumnLayout {
