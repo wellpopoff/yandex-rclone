@@ -1,0 +1,586 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>yandex-rclone — Яндекс.Диск через rclone на Linux, Windows и macOS</title>
+  <meta name="description" content="Неофициальный клиент Яндекс.Диска через rclone: выборочная двусторонняя синхронизация папок, трей и KDE-плазмоид, мастер установки, публичные ссылки и автозапуск.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="yandex-rclone — Яндекс.Диск через rclone">
+  <meta property="og:description" content="Двусторонняя синхронизация папок через rclone bisync, трей, KDE-плазмоид, мастер установки и публичные ссылки.">
+  <meta property="og:url" content="https://wellpopoff.github.io/yandex-rclone/">
+  <link rel="icon" href="images/logo.svg" type="image/svg+xml">
+  <style>
+    :root {
+      --bg: #080d0b;
+      --bg-soft: #0f1814;
+      --panel: #101815;
+      --panel-2: #16211c;
+      --border: #273b32;
+      --text: #e8f2ed;
+      --muted: #8fa69b;
+      --accent: #4ade80;
+      --accent-2: #a7f3d0;
+      --accent-ink: #04150d;
+      --radius: 16px;
+      --shadow: 0 24px 60px rgb(0 0 0 / 45%);
+      --max: 1120px;
+    }
+
+    * { box-sizing: border-box; }
+
+    html { scroll-behavior: smooth; }
+
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
+      font-size: 17px;
+      line-height: 1.65;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a { color: var(--accent-2); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+
+    img { max-width: 100%; height: auto; display: block; }
+
+    code {
+      font-family: "Cascadia Mono", Consolas, "Liberation Mono", monospace;
+      font-size: 0.9em;
+      background: rgb(74 222 128 / 10%);
+      border: 1px solid rgb(74 222 128 / 22%);
+      border-radius: 6px;
+      padding: 0.1em 0.38em;
+      color: #c9f5dc;
+    }
+
+    .wrap {
+      width: min(100% - 40px, var(--max));
+      margin-inline: auto;
+    }
+
+    .site-header {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: rgb(8 13 11 / 86%);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .nav {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 24px;
+      min-height: 64px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      color: var(--text);
+      font-weight: 700;
+      font-size: 1.15rem;
+      letter-spacing: 0.01em;
+    }
+
+    .brand:hover { text-decoration: none; }
+    .brand img { width: 32px; height: 32px; border-radius: 8px; }
+
+    .nav-links {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px 22px;
+      font-size: 0.95rem;
+    }
+
+    .nav-links a { color: var(--muted); }
+    .nav-links a:hover { color: var(--text); text-decoration: none; }
+
+    main { overflow: clip; }
+
+    section { padding: 74px 0; }
+
+    .hero {
+      padding: 46px 0 70px;
+      background:
+        radial-gradient(900px 480px at 82% 8%, rgb(74 222 128 / 16%), transparent 65%),
+        radial-gradient(700px 420px at 0% 30%, rgb(167 243 208 / 8%), transparent 60%);
+    }
+
+    .hero-single { max-width: 840px; }
+
+    .eyebrow {
+      margin: 0 0 14px;
+      color: var(--accent-2);
+      font-size: 0.9rem;
+      font-weight: 600;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+    }
+
+    h1 {
+      margin: 0 0 20px;
+      font-size: clamp(2.15rem, 5vw, 3.6rem);
+      line-height: 1.1;
+      letter-spacing: -0.02em;
+    }
+
+    h1 .name { color: var(--accent); }
+
+    .lead {
+      margin: 0 0 28px;
+      color: var(--muted);
+      font-size: 1.12rem;
+      max-width: 62ch;
+    }
+
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      min-height: 46px;
+      padding: 10px 20px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: var(--panel-2);
+      color: var(--text);
+      font-weight: 600;
+      font-size: 0.98rem;
+      transition: transform 0.15s ease, border-color 0.15s ease, background 0.15s ease;
+    }
+
+    .btn:hover {
+      text-decoration: none;
+      transform: translateY(-1px);
+      border-color: var(--accent);
+    }
+
+    .btn.primary {
+      background: linear-gradient(180deg, #6ee7a8, #22c77a);
+      border-color: #6ee7a8;
+      color: var(--accent-ink);
+    }
+
+    .btn.primary:hover { border-color: #a7f3d0; }
+
+    .hint {
+      margin: 0;
+      color: var(--muted);
+      font-size: 0.92rem;
+    }
+
+    h2 {
+      margin: 0 0 12px;
+      font-size: clamp(1.6rem, 3vw, 2.2rem);
+      line-height: 1.2;
+      letter-spacing: -0.01em;
+    }
+
+    .section-head {
+      max-width: 68ch;
+      margin-bottom: 34px;
+    }
+
+    .section-head p {
+      margin: 0;
+      color: var(--muted);
+    }
+
+    .cards {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 18px;
+    }
+
+    .card {
+      padding: 24px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      background: linear-gradient(180deg, var(--panel), var(--bg-soft));
+    }
+
+    .card h3 {
+      margin: 0 0 8px;
+      font-size: 1.1rem;
+      line-height: 1.35;
+    }
+
+    .card p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 0.97rem;
+    }
+
+    .start-grid {
+      display: grid;
+      grid-template-columns: 1fr 1.1fr;
+      gap: 24px;
+      align-items: start;
+    }
+
+    .panel {
+      padding: 26px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      background: var(--panel);
+    }
+
+    .panel h3 {
+      margin: 0 0 14px;
+      font-size: 1.15rem;
+    }
+
+    ol.steps {
+      margin: 0;
+      padding-left: 1.3em;
+      color: var(--muted);
+    }
+
+    ol.steps li { margin-bottom: 8px; }
+    ol.steps li:last-child { margin-bottom: 0; }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.95rem;
+    }
+
+    th, td {
+      padding: 7px 0;
+      text-align: left;
+      vertical-align: top;
+      border-bottom: 1px solid rgb(39 59 50 / 70%);
+    }
+
+    tr:last-child td { border-bottom: 0; }
+    th { color: var(--muted); font-weight: 600; }
+    td:first-child { white-space: nowrap; padding-right: 14px; width: 46%; }
+    td { color: var(--muted); }
+
+    .download-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 18px;
+      margin-bottom: 18px;
+    }
+
+    .download-card {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 10px;
+      padding: 26px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      background: linear-gradient(180deg, var(--panel), var(--bg-soft));
+    }
+
+    .download-card h3 { margin: 0; font-size: 1.18rem; }
+    .download-card p { margin: 0; color: var(--muted); font-size: 0.97rem; }
+    .download-card .btn { margin-top: auto; }
+    .download-card .spacer { flex: 1; }
+
+    .note {
+      margin: 0;
+      padding: 18px 22px;
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--accent);
+      border-radius: 12px;
+      background: var(--bg-soft);
+      color: var(--muted);
+      font-size: 0.96rem;
+    }
+
+    .note strong { color: var(--text); }
+
+    .docs-links {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px 22px;
+      margin: 0;
+      padding: 0;
+      list-style: none;
+    }
+
+    .docs-links a {
+      display: inline-flex;
+      align-items: baseline;
+      gap: 8px;
+    }
+
+    .docs-links a::before {
+      content: "→";
+      color: var(--accent);
+    }
+
+    .site-footer {
+      padding: 34px 0 46px;
+      border-top: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 0.92rem;
+    }
+
+    .footer-row {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 12px 28px;
+    }
+
+    .footer-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px 20px;
+    }
+
+    @media (max-width: 860px) {
+      .start-grid { grid-template-columns: 1fr; }
+      .docs-links { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .nav-links { display: none; }
+    }
+
+    @media (max-width: 620px) {
+      body { font-size: 16px; }
+      section { padding: 54px 0; }
+      .cards, .download-grid, .docs-links { grid-template-columns: 1fr; }
+      .panel, .card, .download-card { padding: 20px; }
+      td:first-child { white-space: normal; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto; }
+      .btn { transition: none; }
+    }
+  </style>
+</head>
+<body>
+  <header class="site-header">
+    <div class="wrap nav">
+      <a class="brand" href="#top">
+        <img src="images/logo.svg" alt="" width="32" height="32">
+        <span>yandex-rclone</span>
+      </a>
+      <nav class="nav-links" aria-label="Разделы страницы">
+        <a href="#features">Возможности</a>
+        <a href="#start">Быстрый старт</a>
+        <a href="#install">Установка</a>
+        <a href="#docs">Документация</a>
+        <a href="https://github.com/wellpopoff/yandex-rclone" rel="noopener">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero">
+      <div class="wrap hero-single">
+        <p class="eyebrow">Linux · Windows · macOS · GPL-2.0-or-later</p>
+        <h1><span class="name">yandex-rclone</span> — Яндекс.Диск через rclone</h1>
+        <p class="lead">
+          Неофициальный клиент Яндекс.Диска для Linux, Windows и macOS: выборочная
+          двусторонняя синхронизация папок через <code>rclone bisync</code>, индикатор
+          в трее и на панели KDE, мастер установки, публичные ссылки и пункт
+          контекстного меню.
+        </p>
+        <div class="actions">
+          <a class="btn primary" href="https://github.com/wellpopoff/yandex-rclone/releases/latest">Скачать для Linux</a>
+          <a class="btn" href="#docs">Инструкции по сборке</a>
+        </div>
+        <p class="hint">Версия 2.0.12 · установщик для Linux (Rust) · Windows и macOS — сборка из исходников · <a href="https://github.com/wellpopoff/yandex-rclone/releases">все релизы</a></p>
+      </div>
+    </section>
+
+    <section id="features">
+      <div class="wrap">
+        <div class="section-head">
+          <h2>Возможности</h2>
+          <p>Выборочная синхронизация с Яндекс.Диском, которая живёт в трее и на панели KDE.</p>
+        </div>
+        <div class="cards">
+          <article class="card">
+            <h3>Двусторонняя синхронизация</h3>
+            <p>
+              Выборочная синхронизация папок через <code>rclone bisync</code>: изменения
+              уходят в облако и приходят обратно.
+            </p>
+          </article>
+          <article class="card">
+            <h3>Мгновенная реакция на изменения</h3>
+            <p>
+              Наблюдение за файлами (<code>inotify</code> / <code>FSEvents</code> /
+              <code>ReadDirectoryChangesW</code>): изменившиеся папки синхронизируются
+              сразу, полный обход идёт по интервалу как страховка для изменений в облаке.
+            </p>
+          </article>
+          <article class="card">
+            <h3>Дерево папок облака</h3>
+            <p>
+              Трёхсостоятельные чекбоксы, ленивая загрузка и поиск по папкам облака.
+            </p>
+          </article>
+          <article class="card">
+            <h3>Трей и KDE Plasma</h3>
+            <p>
+              Индикатор в трее для Linux (SNI/AppIndicator), Windows
+              (<code>pystray</code> / Win32) и macOS (menu bar), а также виджет
+              KDE Plasma 6.
+            </p>
+          </article>
+          <article class="card">
+            <h3>Статус и управление</h3>
+            <p>
+              Быстрый статус <code>control status --brief</code>, журнал, пауза и
+              возобновление синхронизации.
+            </p>
+          </article>
+          <article class="card">
+            <h3>Защита от массовых удалений</h3>
+            <p>
+              Ограничения <code>maxDelete</code> и <code>maxDeleteSize</code>, порог
+              <code>skipAfterFailures</code>, обход недопустимых имён NTFS,
+              <code>deleteEmptyFolders</code> и watchdog
+              (<code>maxRunMinutes</code>/<code>stallMinutes</code>).
+            </p>
+          </article>
+          <article class="card">
+            <h3>Публичные ссылки</h3>
+            <p>
+              Пункт контекстного меню Dolphin и проводника Windows для получения
+              публичной ссылки на файл.
+            </p>
+          </article>
+          <article class="card">
+            <h3>Автозапуск и Rust-порт</h3>
+            <p>
+              Автозапуск: systemd (Linux), LaunchAgent (macOS), реестр Run (Windows).
+              Rust-порт демона и CLI совместим с Python-версией по
+              <code>config.json</code>/<code>status.json</code>.
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="start">
+      <div class="wrap">
+        <div class="section-head">
+          <h2>Быстрый старт</h2>
+          <p>Установка из готового релиза или сборка из исходников.</p>
+        </div>
+        <div class="start-grid">
+          <div class="panel">
+            <h3>Первые шаги</h3>
+            <ol class="steps">
+              <li>На Linux скачайте установщик <code>yandex-rclone-install-rust-&lt;версия&gt;.run</code> из релизов или соберите проект: <code>bash scripts/build-linux.sh</code>.</li>
+              <li>Запустите установщик: <code>sh yandex-rclone-install-rust-&lt;версия&gt;.run</code>.</li>
+              <li>Пройдите мастер настройки и выберите папки для синхронизации.</li>
+              <li>Управляйте синхронизацией из трея, виджета KDE Plasma или командой <code>control status --brief</code>.</li>
+            </ol>
+          </div>
+          <div class="panel">
+            <h3>Сборка из исходников</h3>
+            <table>
+              <tbody>
+                <tr><td><code>scripts/build-linux.sh</code></td><td>сборка для Linux</td></tr>
+                <tr><td><code>scripts\build-windows.ps1</code></td><td>сборка для Windows (PowerShell)</td></tr>
+                <tr><td><code>scripts/build-mac.sh</code></td><td>сборка для macOS; <code>--rust</code> — Rust-вариант</td></tr>
+                <tr><td><code>scripts/build-rust.sh</code></td><td>только Rust-компоненты</td></tr>
+                <tr><td><code>scripts/check.sh</code></td><td>проверка Python/shell и <code>cargo check --workspace</code></td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="install">
+      <div class="wrap">
+        <div class="section-head">
+          <h2>Установка</h2>
+          <p>Готовый установщик для Linux или сборка из исходников для всех платформ.</p>
+        </div>
+        <div class="download-grid">
+          <article class="download-card">
+            <h3>Установщик для Linux (Rust)</h3>
+            <p><code>yandex-rclone-install-rust-&lt;версия&gt;.run</code></p>
+            <p>
+              Готовый установщик Rust-версии для Linux. Запуск:
+              <code>sh yandex-rclone-install-rust-&lt;версия&gt;.run</code>.
+            </p>
+            <div class="spacer"></div>
+            <a class="btn primary" href="https://github.com/wellpopoff/yandex-rclone/releases/latest">Скачать с GitHub Releases</a>
+          </article>
+          <article class="download-card">
+            <h3>Windows и macOS</h3>
+            <p><code>docs/WINDOWS-BUILD.md · docs/MAC-BUILD.md</code></p>
+            <p>
+              Сборка из исходников: Python/Qt-версия и Rust-порт. Пошаговые инструкции
+              для каждой платформы — в документации репозитория.
+            </p>
+            <div class="spacer"></div>
+            <a class="btn" href="#docs">Документация по сборке</a>
+          </article>
+        </div>
+        <p class="note">
+          <strong>Проект не связан с ООО «Яндекс».</strong> <code>rclone</code> не входит
+          в репозиторий — сборка скачивает его с rclone.org или его кладут рядом с
+          бинарниками. Python-версии на Linux нужны Python 3.10+, PyQt6, rclone и
+          systemd; Rust-вариант на Windows самодостаточен: <code>rclone.exe</code>
+          упакован, exe собраны со статическим CRT.
+        </p>
+      </div>
+    </section>
+
+    <section id="docs">
+      <div class="wrap">
+        <div class="section-head">
+          <h2>Документация</h2>
+          <p>Архитектура, сборка по платформам и Rust-порт.</p>
+        </div>
+        <ul class="docs-links">
+          <li><a href="https://github.com/wellpopoff/yandex-rclone/blob/main/README.md">README</a></li>
+          <li><a href="https://github.com/wellpopoff/yandex-rclone/blob/main/docs/ARCHITECTURE.md">Архитектура</a></li>
+          <li><a href="https://github.com/wellpopoff/yandex-rclone/blob/main/docs/LINUX-BUILD.md">Сборка для Linux</a></li>
+          <li><a href="https://github.com/wellpopoff/yandex-rclone/blob/main/docs/WINDOWS-BUILD.md">Сборка для Windows</a></li>
+          <li><a href="https://github.com/wellpopoff/yandex-rclone/blob/main/docs/MAC-BUILD.md">Сборка для macOS</a></li>
+          <li><a href="https://github.com/wellpopoff/yandex-rclone/blob/main/docs/RUST-MACOS-BUILD.md">Rust на macOS</a></li>
+          <li><a href="https://github.com/wellpopoff/yandex-rclone/blob/main/rust/README.md">Rust-порт</a></li>
+          <li><a href="https://github.com/wellpopoff/yandex-rclone/blob/main/CHANGELOG.md">История изменений</a></li>
+          <li><a href="https://github.com/wellpopoff/yandex-rclone/blob/main/CONTRIBUTING.md">Участие в проекте</a></li>
+          <li><a href="https://github.com/wellpopoff/yandex-rclone/blob/main/LICENSE">Лицензия</a></li>
+        </ul>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap footer-row">
+      <p style="margin: 0; max-width: 62ch;">
+        Код yandex-rclone распространяется по лицензии GPL-2.0-or-later. Проект не
+        связан с ООО «Яндекс»; rclone распространяется под собственной лицензией.
+        Код и документация частично подготовлены с помощью ИИ под управлением
+        и проверкой автора.
+      </p>
+      <div class="footer-links">
+        <a href="https://github.com/wellpopoff/yandex-rclone" rel="noopener">GitHub</a>
+        <a href="https://github.com/wellpopoff/yandex-rclone/releases" rel="noopener">Релизы</a>
+        <a href="https://github.com/wellpopoff/yandex-rclone/issues" rel="noopener">Сообщить об ошибке</a>
+        <a href="https://github.com/wellpopoff/yandex-rclone/blob/main/LICENSE" rel="noopener">Лицензия</a>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>
