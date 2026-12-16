@@ -5,7 +5,7 @@
 ; выполняются мастером YandexDiskConfigurator.exe после копирования файлов.
 
 #define MyAppName "Яндекс.Диск (rclone)"
-#define MyAppVersion "2.0.9"
+#define MyAppVersion "2.0.10"
 #define MyAppPublisher "yandex-rclone"
 #define MyAppTrayExe "yandex-rclone-tray.exe"
 #define MyConfigurator "YandexDiskConfigurator.exe"

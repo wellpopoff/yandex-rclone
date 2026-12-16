@@ -48,6 +48,11 @@ KCM.SimpleKCM {
         "Переименовать: файл.conflict1",
         "Переименовать с суффиксом"
     ]
+    readonly property var renameStrategyValues: ["modtime", "hash"]
+    readonly property var renameStrategyLabels: [
+        "По времени изменения (быстро)",
+        "По содержимому, md5 (медленно)"
+    ]
 
     readonly property string toolPath: {
         var url = Qt.resolvedUrl("../../tools/yandex-rclone-control").toString();
@@ -128,12 +133,15 @@ KCM.SimpleKCM {
         autostartCheck.checked = root.autostartInitial;
 
         intervalSpin.value = Math.max(1, Math.round((Number(cfg.intervalSeconds) || 600) / 60));
-        transfersSpin.value = Number(cfg.transfers) || 8;
-        checkersSpin.value = Number(cfg.checkers) || 16;
+        transfersSpin.value = Number(cfg.transfers) || 4;
+        checkersSpin.value = Number(cfg.checkers) || 8;
         tpsSpin.value = Number(cfg.tpslimit) || 0;
         modifyWindowField.text = cfg.modifyWindow || "2s";
         bwlimitField.text = cfg.bwlimit || "";
         trackRenamesCheck.checked = cfg.trackRenames !== false;
+        renameStrategyCombo.currentIndex = Math.max(0, root.renameStrategyValues.indexOf(cfg.trackRenamesStrategy || "modtime"));
+        watchCheck.checked = cfg.watch !== false;
+        watchDebounceSpin.value = Number(cfg.watchDebounceMs) || 3000;
         emptyDirsCheck.checked = cfg.createEmptyDirs !== false;
         deleteEmptyFoldersCheck.checked = cfg.deleteEmptyFolders === true;
         localRootField.text = cfg.localRoot || "";
@@ -187,6 +195,9 @@ KCM.SimpleKCM {
             modifyWindow: modifyWindowField.text.trim() || "2s",
             bwlimit: bwlimitField.text.trim(),
             trackRenames: trackRenamesCheck.checked,
+            trackRenamesStrategy: root.renameStrategyValues[renameStrategyCombo.currentIndex] || "modtime",
+            watch: watchCheck.checked,
+            watchDebounceMs: Math.round(watchDebounceSpin.value),
             createEmptyDirs: emptyDirsCheck.checked,
             deleteEmptyFolders: deleteEmptyFoldersCheck.checked,
             localRoot: localRootField.text.trim(),
@@ -314,7 +325,7 @@ KCM.SimpleKCM {
                     from: 1
                     to: 1440
                     stepSize: 1
-                    Kirigami.FormData.label: "Интервал проверки, минут:"
+                    Kirigami.FormData.label: "Интервал полной проверки, минут:"
                     onValueChanged: root.markDirty()
                 }
 
@@ -364,6 +375,33 @@ KCM.SimpleKCM {
                     text: "Отслеживать переименования файлов и папок"
                     Kirigami.FormData.label: ""
                     onToggled: root.markDirty()
+                }
+
+                QQC2.ComboBox {
+                    id: renameStrategyCombo
+                    Layout.fillWidth: true
+                    model: root.renameStrategyLabels
+                    enabled: trackRenamesCheck.checked
+                    Kirigami.FormData.label: "Стратегия переименований:"
+                    onActivated: root.markDirty()
+                }
+
+                QQC2.CheckBox {
+                    id: watchCheck
+                    text: "Наблюдать за файлами (мгновенная синхронизация)"
+                    Kirigami.FormData.label: ""
+                    onToggled: root.markDirty()
+                }
+
+                QQC2.SpinBox {
+                    id: watchDebounceSpin
+                    from: 500
+                    to: 60000
+                    stepSize: 500
+                    editable: true
+                    enabled: watchCheck.checked
+                    Kirigami.FormData.label: "Задержка наблюдения, мс:"
+                    onValueChanged: root.markDirty()
                 }
 
                 QQC2.CheckBox {

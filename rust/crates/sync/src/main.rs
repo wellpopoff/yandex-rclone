@@ -24,6 +24,12 @@ use yandex_rclone_core::platform;
 use yandex_rclone_core::skip;
 use yandex_rclone_core::status::Status;
 
+mod watch;
+use watch::{FolderWatcher, WatchSignature};
+
+/// Свежесть кэша каталогов облака (cloud-folders.json), см. cached_remote_dirs.
+const CLOUD_CACHE_TTL_SECS: u64 = 3600;
+
 /// Минимум свободного места: локально — 1 ГиБ, в облаке — 200 МиБ.
 const MIN_LOCAL_FREE: u64 = 1024 * 1024 * 1024;
 const MIN_CLOUD_FREE: u64 = 200 * 1024 * 1024;
@@ -82,16 +88,24 @@ fn run(args: Args) -> Result<()> {
     log(&paths::log_path(), "=== демон запущен (rust) ===");
 
     let mut last_quota = Instant::now() - Duration::from_secs(3600);
+    let suppress_watch = Arc::new(AtomicBool::new(false));
+    let mut folder_watcher: Option<FolderWatcher> = None;
+    let mut pending_dirty: HashSet<String> = HashSet::new();
+    let mut last_full: Option<Instant> = None;
+    let mut last_cycle_end: Instant;
+    let mut wake = Wake::Full;
     while !stop.load(Ordering::Relaxed) {
         let cfg = Config::load(&paths::config_path());
         status.set("interval", json!(cfg.interval_seconds));
         status.retain_folders(&cfg.folders);
+        update_watcher(&mut folder_watcher, &cfg, &suppress_watch, &stop);
 
         if paths::flags_dir().join("pause").exists() {
             status.set("paused", json!(true));
             status.set("state", json!("paused"));
             status.save()?;
             sleep_cancellable(Duration::from_secs(2), &stop);
+            wake = Wake::Full;
             continue;
         }
         status.set("paused", json!(false));
@@ -101,17 +115,42 @@ fn run(args: Args) -> Result<()> {
             last_quota = Instant::now();
         }
 
-        cycle(&cfg, &mut status, &stop, args.dry_run)?;
+        let only: Option<Vec<String>> = match &wake {
+            Wake::Full => None,
+            Wake::Partial(list) => Some(list.clone()),
+            Wake::Stop => break,
+        };
+        let is_full = only.is_none();
+        if let Some(list) = &only {
+            log(
+                &paths::log_path(),
+                &format!("WATCH: синхронизация изменившихся папок: {}", list.join(", ")),
+            );
+        }
+
+        // События наблюдения во время цикла — это почти всегда наши же
+        // скачанные файлы; не даём им запустить лишний цикл. Небольшая пауза
+        // после цикла даёт событиям bisync «осесть».
+        suppress_watch.store(true, Ordering::Relaxed);
+        let cycle_result = cycle(&cfg, &mut status, &stop, args.dry_run, only.as_deref());
+        sleep_cancellable(Duration::from_millis(500), &stop);
+        suppress_watch.store(false, Ordering::Relaxed);
+        cycle_result?;
+        last_cycle_end = Instant::now();
+        if is_full {
+            last_full = Some(last_cycle_end);
+        }
         if args.once {
             break;
         }
-        let interval = match status.get_str("state").as_deref() {
-            // Ошибки и офлайн-состояние повторяем через минуту, а не через
-            // весь интервал (10 минут).
-            Some("error") | Some("offline") => 60,
-            _ => cfg.interval_seconds.max(30) as u64,
-        };
-        wait_interval(interval, &stop);
+        wake = wait_for_work(
+            &cfg,
+            &status,
+            &mut pending_dirty,
+            last_full,
+            last_cycle_end,
+            &stop,
+        );
     }
 
     status.set("running", json!(false));
@@ -139,17 +178,132 @@ fn sleep_cancellable(duration: Duration, stop: &Arc<AtomicBool>) {
     }
 }
 
-fn wait_interval(seconds: u64, stop: &Arc<AtomicBool>) {
-    let end = Instant::now() + Duration::from_secs(seconds);
-    while Instant::now() < end && !stop.load(Ordering::Relaxed) {
-        if paths::flags_dir().join("now").exists() {
-            let _ = fs::remove_file(paths::flags_dir().join("now"));
-            return;
+/// Создаёт/пересоздаёт наблюдатель при смене watch/watchDebounceMs/папок/
+/// исключений в конфиге; при `watch: false` выключает его.
+fn update_watcher(
+    slot: &mut Option<FolderWatcher>,
+    cfg: &Config,
+    suppress: &Arc<AtomicBool>,
+    stop: &Arc<AtomicBool>,
+) {
+    if !cfg.watch {
+        if slot.take().is_some() {
+            log(&paths::log_path(), "WATCH: наблюдение выключено");
         }
-        if paths::flags_dir().join("pause").exists() {
-            return;
+        return;
+    }
+    let signature = WatchSignature {
+        debounce_ms: cfg.watch_debounce_ms.max(200) as u64,
+        folders: cfg
+            .folder_pairs()
+            .into_iter()
+            .map(|(folder, _, local)| (folder, local))
+            .collect(),
+        excludes: cfg.excludes.clone(),
+    };
+    let need_new = match slot {
+        Some(watcher) => watcher.signature != signature,
+        None => true,
+    };
+    if need_new {
+        match FolderWatcher::start(signature, suppress.clone(), stop.clone()) {
+            Ok(watcher) => {
+                log(
+                    &paths::log_path(),
+                    &format!(
+                        "WATCH: наблюдение включено (папок: {}, задержка {} мс)",
+                        watcher.signature.folders.len(),
+                        watcher.signature.debounce_ms
+                    ),
+                );
+                *slot = Some(watcher);
+            }
+            Err(err) => {
+                *slot = None;
+                log(&paths::log_path(), &format!("WATCH: {err}"));
+            }
         }
-        std::thread::sleep(Duration::from_secs(1));
+    } else if let Some(watcher) = slot.as_mut() {
+        watcher.add_folders();
+    }
+}
+
+/// Минимальная пауза после цикла перед следующим watcher-циклом: не даём
+/// непрерывным правкам запускать bisync сплошным потоком.
+const WATCH_COOLDOWN: Duration = Duration::from_secs(30);
+
+enum Wake {
+    /// Полный цикл по всем папкам (интервал, `flags/now`).
+    Full,
+    /// Синхронизировать только изменившиеся папки (список имён из config.json).
+    Partial(Vec<String>),
+    Stop,
+}
+
+/// Читает и удаляет накопленный наблюдателем список изменившихся папок
+/// (`flags/watch-dirty`, по одной JSON-строке на папку).
+fn take_watch_dirty() -> Vec<String> {
+    let path = paths::flags_dir().join("watch-dirty");
+    let Ok(text) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let _ = fs::remove_file(&path);
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_str::<String>(line).unwrap_or_else(|_| line.to_string()))
+        .collect()
+}
+
+/// Ждёт повода для следующего цикла: `flags/now`, изменения от наблюдателя
+/// или срок полного интервала.
+fn wait_for_work(
+    cfg: &Config,
+    status: &Status,
+    pending: &mut HashSet<String>,
+    last_full: Option<Instant>,
+    last_cycle_end: Instant,
+    stop: &Arc<AtomicBool>,
+) -> Wake {
+    let now_flag = paths::flags_dir().join("now");
+    let pause_flag = paths::flags_dir().join("pause");
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return Wake::Stop;
+        }
+        if pause_flag.exists() {
+            // Внешний цикл покажет статус «пауза» и дождётся снятия флага.
+            return Wake::Full;
+        }
+        if now_flag.exists() {
+            let _ = fs::remove_file(&now_flag);
+            pending.clear();
+            return Wake::Full;
+        }
+        for folder in take_watch_dirty() {
+            if cfg.folders.iter().any(|item| item == &folder) {
+                pending.insert(folder);
+            }
+        }
+        let full_interval = match status.get_str("state").as_deref() {
+            // Ошибки и офлайн-состояние повторяем через минуту, а не через
+            // весь интервал.
+            Some("error") | Some("offline") => 60,
+            _ => cfg.interval_seconds.max(30) as u64,
+        };
+        let full_due = last_full
+            .map(|at| at.elapsed() >= Duration::from_secs(full_interval))
+            .unwrap_or(true);
+        if full_due {
+            pending.clear();
+            return Wake::Full;
+        }
+        if !pending.is_empty() && last_cycle_end.elapsed() >= WATCH_COOLDOWN {
+            let mut list: Vec<String> = pending.drain().collect();
+            list.sort();
+            return Wake::Partial(list);
+        }
+        sleep_cancellable(Duration::from_millis(500), stop);
     }
 }
 
@@ -192,7 +346,13 @@ fn read_resync() -> Option<Value> {
     Some(serde_json::from_str(&text).unwrap_or_else(|_| json!("all")))
 }
 
-fn cycle(cfg: &Config, status: &mut Status, stop: &Arc<AtomicBool>, dry_run: bool) -> Result<()> {
+fn cycle(
+    cfg: &Config,
+    status: &mut Status,
+    stop: &Arc<AtomicBool>,
+    dry_run: bool,
+    only: Option<&[String]>,
+) -> Result<()> {
     // Состояние до цикла нужно, чтобы не повторять уведомление об одной и той
     // же ошибке каждые 10 минут.
     let previous_state = status.get_str("state").unwrap_or_default();
@@ -238,20 +398,30 @@ fn cycle(cfg: &Config, status: &mut Status, stop: &Arc<AtomicBool>, dry_run: boo
         return Ok(());
     }
 
-    let Some(top) = list_remote_dirs(cfg, "")? else {
-        let message = "нет связи с облаком";
-        status.set("state", json!("offline"));
-        status.set("lastError", json!(message));
-        status.set("lastErrorTime", json!(now_iso()));
-        status.save()?;
-        log(&paths::log_path(), &format!("OFFLINE: {message}"));
-        if notify_enabled(cfg, "errors") && previous_state != "offline" {
-            platform::notify(
-                "Яндекс.Диск: нет связи",
-                "Нет связи с облаком — повторю попытку через минуту.",
-            );
-        }
-        return Ok(());
+    // Свежий cloud-folders.json (обновляется `control refresh-folders`)
+    // избавляет от сетевого листинга облака на каждом цикле. Если кэша нет,
+    // он устарел или в нём нет какой-то папки — проверяем облако вживую.
+    let cloud_cache = cached_remote_dirs(cfg);
+    let top: HashSet<String> = match &cloud_cache {
+        Some(all) => cache_children(all, ""),
+        None => match list_remote_dirs(cfg, "")? {
+            Some(list) => list,
+            None => {
+                let message = "нет связи с облаком";
+                status.set("state", json!("offline"));
+                status.set("lastError", json!(message));
+                status.set("lastErrorTime", json!(now_iso()));
+                status.save()?;
+                log(&paths::log_path(), &format!("OFFLINE: {message}"));
+                if notify_enabled(cfg, "errors") && previous_state != "offline" {
+                    platform::notify(
+                        "Яндекс.Диск: нет связи",
+                        "Нет связи с облаком — повторю попытку через минуту.",
+                    );
+                }
+                return Ok(());
+            }
+        },
     };
 
     if let Some(quota) = cloud_quota(cfg) {
@@ -278,7 +448,14 @@ fn cycle(cfg: &Config, status: &mut Status, stop: &Arc<AtomicBool>, dry_run: boo
     parent_cache.insert(String::new(), top.clone());
     let mut pending: Vec<(String, String, PathBuf)> = Vec::new();
     let mut missing: Vec<String> = Vec::new();
+    let selected: Option<HashSet<&str>> =
+        only.map(|list| list.iter().map(String::as_str).collect());
     for (folder, remote, local) in cfg.folder_pairs() {
+        if let Some(selected) = &selected {
+            if !selected.contains(folder.as_str()) {
+                continue;
+            }
+        }
         let (parent, leaf) = match folder.rsplit_once('/') {
             Some((parent, leaf)) => (parent.to_string(), leaf.to_string()),
             None => (String::new(), folder.clone()),
@@ -286,7 +463,10 @@ fn cycle(cfg: &Config, status: &mut Status, stop: &Arc<AtomicBool>, dry_run: boo
         let dirs = if let Some(cached) = parent_cache.get(&parent) {
             cached.clone()
         } else {
-            let listed = list_remote_dirs(cfg, &parent)?.unwrap_or_default();
+            let listed = match &cloud_cache {
+                Some(all) => cache_children(all, &parent),
+                None => list_remote_dirs(cfg, &parent)?.unwrap_or_default(),
+            };
             parent_cache.insert(parent.clone(), listed.clone());
             listed
         };
@@ -676,10 +856,11 @@ fn run_bisync(
     if cfg.track_renames && !resync && !first_run {
         args.extend([
             "--track-renames".into(),
-            // Yandex поддерживает md5, поэтому hash надёжнее modtime:
-            // меньше шансов принять разные файлы за переименование.
+            // modtime не хеширует все файлы на каждом цикле (в отличие от
+            // hash/md5 — главный источник нагрузки); hash можно включить
+            // в настройках, если важнее точность поиска переименований.
             "--track-renames-strategy".into(),
-            "hash".into(),
+            cfg.track_renames_strategy.clone(),
             "--max-delete-renames-aware".into(),
         ]);
     }
@@ -1281,6 +1462,50 @@ fn mirror_empty_folder(
         );
     }
     Ok(result)
+}
+
+fn cached_remote_dirs(cfg: &Config) -> Option<HashSet<String>> {
+    let path = paths::cloud_cache();
+    let modified = fs::metadata(&path).ok()?.modified().ok()?;
+    if modified.elapsed().ok()? > Duration::from_secs(CLOUD_CACHE_TTL_SECS) {
+        return None;
+    }
+    let text = fs::read_to_string(&path).ok()?;
+    let items: Vec<String> = serde_json::from_str(&text).ok()?;
+    let all: HashSet<String> = items
+        .into_iter()
+        .map(|item| item.trim().trim_matches('/').to_string())
+        .filter(|item| !item.is_empty())
+        .collect();
+    if all.is_empty() {
+        return None;
+    }
+    for (folder, _, _) in cfg.folder_pairs() {
+        let folder = folder.trim_matches('/');
+        if !all.contains(folder)
+            && !all
+                .iter()
+                .any(|entry| entry.starts_with(&format!("{folder}/")))
+        {
+            return None;
+        }
+    }
+    Some(all)
+}
+
+fn cache_children(all: &HashSet<String>, parent: &str) -> HashSet<String> {
+    let parent = parent.trim_matches('/');
+    let prefix = if parent.is_empty() {
+        String::new()
+    } else {
+        format!("{parent}/")
+    };
+    all.iter()
+        .filter_map(|entry| entry.strip_prefix(&prefix))
+        .filter_map(|rest| rest.split('/').next())
+        .filter(|name| !name.is_empty())
+        .map(ToString::to_string)
+        .collect()
 }
 
 fn list_remote_dirs(cfg: &Config, prefix: &str) -> Result<Option<HashSet<String>>> {

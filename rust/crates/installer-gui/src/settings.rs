@@ -21,6 +21,11 @@ pub const LOSER_VALUES: &[(&str, &str)] = &[
     ("pathname", "Переименовать с суффиксом"),
 ];
 
+pub const RENAME_STRATEGY_VALUES: &[(&str, &str)] = &[
+    ("modtime", "По времени изменения (быстро)"),
+    ("hash", "По содержимому, md5 (медленно)"),
+];
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     Main,
@@ -54,6 +59,9 @@ pub struct SettingsForm {
     pub modify_window: String,
     pub bwlimit: String,
     pub track_renames: bool,
+    pub track_renames_strategy: String,
+    pub watch: bool,
+    pub watch_debounce_ms: i64,
     pub create_empty_dirs: bool,
     pub delete_empty_folders: bool,
     pub local_root: String,
@@ -89,12 +97,15 @@ impl Default for SettingsForm {
         Self {
             tab: SettingsTab::Main,
             interval_min: 10,
-            transfers: 8,
-            checkers: 16,
+            transfers: 4,
+            checkers: 8,
             tpslimit: 4,
             modify_window: "2s".into(),
             bwlimit: String::new(),
             track_renames: true,
+            track_renames_strategy: "modtime".into(),
+            watch: true,
+            watch_debounce_ms: 3000,
             create_empty_dirs: true,
             delete_empty_folders: false,
             local_root: String::new(),
@@ -172,12 +183,15 @@ impl SettingsForm {
         Self {
             tab: SettingsTab::Main,
             interval_min: (as_i64(cfg, "intervalSeconds", 600) / 60).max(1),
-            transfers: as_i64(cfg, "transfers", 8),
-            checkers: as_i64(cfg, "checkers", 16),
+            transfers: as_i64(cfg, "transfers", 4),
+            checkers: as_i64(cfg, "checkers", 8),
             tpslimit: as_i64(cfg, "tpslimit", 4),
             modify_window: as_str(cfg, "modifyWindow", "2s"),
             bwlimit: as_str(cfg, "bwlimit", ""),
             track_renames: as_bool(cfg, "trackRenames", true),
+            track_renames_strategy: as_str(cfg, "trackRenamesStrategy", "modtime"),
+            watch: as_bool(cfg, "watch", true),
+            watch_debounce_ms: as_i64(cfg, "watchDebounceMs", 3000),
             create_empty_dirs: as_bool(cfg, "createEmptyDirs", true),
             delete_empty_folders: as_bool(cfg, "deleteEmptyFolders", false),
             local_root: as_str(cfg, "localRoot", ""),
@@ -271,6 +285,9 @@ impl SettingsForm {
             "modifyWindow": self.modify_window.trim(),
             "bwlimit": self.bwlimit.trim(),
             "trackRenames": self.track_renames,
+            "trackRenamesStrategy": self.track_renames_strategy,
+            "watch": self.watch,
+            "watchDebounceMs": self.watch_debounce_ms.clamp(500, 60_000),
             "createEmptyDirs": self.create_empty_dirs,
             "deleteEmptyFolders": self.delete_empty_folders,
             "localRoot": self.local_root.trim(),
@@ -325,7 +342,7 @@ impl SettingsForm {
             .num_columns(2)
             .spacing([12.0, 6.0])
             .show(ui, |ui| {
-                ui.label("Интервал проверки, минут:");
+                ui.label("Интервал полной проверки, минут:");
                 ui.add(egui::DragValue::new(&mut self.interval_min).range(1..=1440));
                 ui.end_row();
 
@@ -368,6 +385,37 @@ impl SettingsForm {
 
         ui.add_space(6.0);
         ui.checkbox(&mut self.track_renames, "Отслеживать переименования");
+        if self.track_renames {
+            ui.horizontal(|ui| {
+                ui.label("Стратегия переименований:");
+                egui::ComboBox::from_id_salt("rename-strategy")
+                    .selected_text(label_for(
+                        RENAME_STRATEGY_VALUES,
+                        &self.track_renames_strategy,
+                    ))
+                    .show_ui(ui, |ui| {
+                        for (value, label) in RENAME_STRATEGY_VALUES {
+                            ui.selectable_value(
+                                &mut self.track_renames_strategy,
+                                (*value).to_string(),
+                                *label,
+                            );
+                        }
+                    });
+            });
+        }
+        ui.checkbox(
+            &mut self.watch,
+            "Наблюдать за файлами (мгновенная синхронизация)",
+        );
+        if self.watch {
+            ui.horizontal(|ui| {
+                ui.label("Задержка наблюдения, мс:");
+                ui.add(
+                    egui::DragValue::new(&mut self.watch_debounce_ms).range(500..=60_000),
+                );
+            });
+        }
         ui.checkbox(&mut self.create_empty_dirs, "Синхронизировать пустые папки");
         ui.checkbox(
             &mut self.delete_empty_folders,
@@ -633,6 +681,9 @@ mod tests {
                 "stallMinutes": 7,
                 "remote": "yandex",
                 "remoteRoot": "Root",
+                "trackRenamesStrategy": "hash",
+                "watch": false,
+                "watchDebounceMs": 5000,
                 "links": {
                     "enabled": false,
                     "copyToClipboard": false,
@@ -652,6 +703,9 @@ mod tests {
         assert_eq!(form.max_run_minutes, 20);
         assert_eq!(form.stall_minutes, 7);
         assert_eq!(form.remote_root, "Root");
+        assert_eq!(form.track_renames_strategy, "hash");
+        assert!(!form.watch);
+        assert_eq!(form.watch_debounce_ms, 5000);
         assert!(!form.links_enabled);
         assert!(!form.links_copy);
         assert!(!form.links_upload);
@@ -663,6 +717,9 @@ mod tests {
         let patch = form.to_config_patch();
         assert_eq!(patch["maxRunMinutes"], 20);
         assert_eq!(patch["stallMinutes"], 7);
+        assert_eq!(patch["trackRenamesStrategy"], "hash");
+        assert_eq!(patch["watch"], false);
+        assert_eq!(patch["watchDebounceMs"], 5000);
         assert_eq!(patch["links"]["enabled"], false);
         assert_eq!(patch["integration"]["panelWidget"], "off");
         assert_eq!(patch["integration"]["desktopShortcut"], true);

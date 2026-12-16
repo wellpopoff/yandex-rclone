@@ -45,6 +45,9 @@ pub struct Config {
     pub tpslimit: i64,
     pub modify_window: String,
     pub track_renames: bool,
+    pub track_renames_strategy: String,
+    pub watch: bool,
+    pub watch_debounce_ms: i64,
     pub create_empty_dirs: bool,
     pub delete_empty_folders: bool,
     pub skip_after_failures: i64,
@@ -72,11 +75,14 @@ impl Default for Config {
             max_delete: 100,
             max_delete_size: "1G".into(),
             max_lock: "2m".into(),
-            transfers: 8,
-            checkers: 16,
+            transfers: 4,
+            checkers: 8,
             tpslimit: 4,
             modify_window: "2s".into(),
             track_renames: true,
+            track_renames_strategy: "modtime".into(),
+            watch: true,
+            watch_debounce_ms: 3000,
             create_empty_dirs: true,
             delete_empty_folders: false,
             skip_after_failures: 3,
@@ -134,6 +140,14 @@ impl Config {
             }
         }
         self.excludes = excludes;
+
+        let strategy = self.track_renames_strategy.trim().to_ascii_lowercase();
+        self.track_renames_strategy = if strategy == "hash" {
+            "hash".to_string()
+        } else {
+            "modtime".to_string()
+        };
+        self.watch_debounce_ms = self.watch_debounce_ms.clamp(500, 60_000);
     }
 
     pub fn local_root_path(&self) -> PathBuf {
@@ -172,4 +186,51 @@ pub fn expand_tilde(value: &str) -> PathBuf {
         return crate::paths::home().join(rest);
     }
     PathBuf::from(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watch_defaults_and_camel_case() {
+        let cfg: Config = serde_json::from_str(
+            r#"{"watch": false, "watchDebounceMs": 5000, "trackRenamesStrategy": "HASH"}"#,
+        )
+        .unwrap();
+        assert!(!cfg.watch);
+        assert_eq!(cfg.watch_debounce_ms, 5000);
+        assert_eq!(cfg.track_renames_strategy, "HASH");
+        let mut cfg = cfg;
+        cfg.normalize();
+        assert_eq!(cfg.track_renames_strategy, "hash");
+
+        let value = serde_json::to_value(Config::default()).unwrap();
+        assert_eq!(value["watch"], true);
+        assert_eq!(value["watchDebounceMs"], 3000);
+        assert_eq!(value["trackRenamesStrategy"], "modtime");
+        assert_eq!(value["transfers"], 4);
+        assert_eq!(value["checkers"], 8);
+    }
+
+    #[test]
+    fn normalize_clamps_strategy_and_debounce() {
+        let mut cfg = Config {
+            track_renames_strategy: "bogus".into(),
+            watch_debounce_ms: 10,
+            ..Config::default()
+        };
+        cfg.normalize();
+        assert_eq!(cfg.track_renames_strategy, "modtime");
+        assert_eq!(cfg.watch_debounce_ms, 500);
+
+        let mut cfg = Config {
+            track_renames_strategy: "hash".into(),
+            watch_debounce_ms: 999_999,
+            ..Config::default()
+        };
+        cfg.normalize();
+        assert_eq!(cfg.track_renames_strategy, "hash");
+        assert_eq!(cfg.watch_debounce_ms, 60_000);
+    }
 }

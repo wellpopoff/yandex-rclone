@@ -15,4 +15,5 @@ fs2.workspace = true
 serde_json.workspace = true
 clap.workspace = true
 signal-hook.workspace = true
+notify.workspace = true
 sha1 = "0.10"

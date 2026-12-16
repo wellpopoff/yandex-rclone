@@ -4,7 +4,7 @@
 
 | Компонент | Назначение |
 |---|---|
-| `yandex-rclone-sync` | демон: цикл по папкам, `rclone bisync`, запись `status.json` |
+| `yandex-rclone-sync` | демон: наблюдение за файлами (`notify`), цикл по папкам, `rclone bisync`, запись `status.json` |
 | `yandex-rclone-control` | CLI/JSON для трея, плазмоида и настроек |
 | `yandex-rclone-link`, `-menu` | публичные ссылки из контекстного меню |
 | `yandex-rclone-setup-oauth`, `-webdav` | подключение аккаунта |
@@ -15,6 +15,8 @@
 ## Поток данных
 
 ```
+локальные файлы ──(notify)──> flags/watch-dirty ──┐ (только изменившиеся папки)
+                                                   ▼
 config.json ──> sync (цикл) ──> rclone bisync ──> Яндекс.Диск
                     │
                     ├──> status.json ──> tray / plasmoid (control status)
@@ -22,6 +24,15 @@ config.json ──> sync (цикл) ──> rclone bisync ──> Яндекс.�
                     ├──> flags/{pause,now,resync}
                     └──> skip.json, bisync/<slug>/
 ```
+
+Наблюдатель (`notify`) следит за локальными папками; после дебаунса
+`watchDebounceMs` он дописывает имена изменившихся папок в
+`flags/watch-dirty`, и демон запускает `bisync` только для них (пауза между
+такими циклами — не чаще раза в 30 с). Полный цикл по всем папкам
+запускается по интервалу `intervalSeconds` и по `flags/now` (ручной `sync`,
+изменение настроек) и остаётся страховкой для изменений в облаке.
+Параметр `watch: false` отключает наблюдение. Список папок облака берётся из
+свежего `cloud-folders.json` (до часа), иначе — обычным листингом rclone.
 
 Трей и плазмоид не читают внутреннее состояние напрямую: они вызывают
 `control`, который печатает JSON. Это единый контракт для Python и Rust версий.
@@ -33,6 +44,7 @@ config.json ──> sync (цикл) ──> rclone bisync ──> Яндекс.�
 | `config.json` | настройки синхронизации (camelCase) |
 | `status.json` | текущее состояние для индикатора |
 | `flags/pause`, `flags/now`, `flags/resync` | управление демоном |
+| `flags/watch-dirty` | изменившиеся локальные папки от наблюдателя |
 | `skip.json` | файлы, исключённые после ошибок/недопустимых имён |
 | `bisync/<slug>-<sha1[0:8]>/` | рабочие листинги `rclone bisync` |
 | `cloud-folders.json` | кэш дерева папок облака |
@@ -54,6 +66,7 @@ config.json ──> sync (цикл) ──> rclone bisync ──> Яндекс.�
 - недопустимые имена NTFS (`<>:"/\|?*`, хвостовые пробелы/точки) — `permanent`;
 - `deleteEmptyFolders` — очистка облака при полной локальной очистке;
 - watchdog `maxRunMinutes`/`stallMinutes` — прерывание зависших проходов;
+- `trackRenamesStrategy` — `modtime` (по умолчанию, без md5 всех файлов) или `hash`;
 - однократный авто-resync с маркером `.auto-resync-failed`;
 - проверка `requireMount`, очистка stale-блокировок, файловый lock.
 

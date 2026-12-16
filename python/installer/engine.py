@@ -35,7 +35,7 @@ import yandex_rclone_platform as platform  # noqa: E402
 
 APP = "Яндекс.Диск (rclone)"
 REMOTE = "yandex"
-APP_VERSION = "2.0.9"
+APP_VERSION = "2.0.10"
 
 HOME = platform.HOME
 BIN_DIR = platform.bindir()
