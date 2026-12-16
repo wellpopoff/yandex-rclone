@@ -72,29 +72,85 @@ impl FolderWatcher {
         Ok(result)
     }
 
-    /// Добавляет наблюдение за папками, которых ещё нет в наборе (папка
-    /// могла появиться позже, после первого запуска).
+    /// Обновляет набор наблюдений: обходит папки, пропуская исключённые и
+    /// нечитаемые каталоги (рекурсивный watch падал целиком от одного
+    /// нечитаемого подкаталога), следит за каждым каталогом отдельно.
+    /// Новые каталоги подхватываются при следующем вызове add_folders.
     pub fn add_folders(&mut self) {
-        for (_, folder) in &self.signature.folders {
-            if self.watched.contains(folder) || !folder.exists() {
+        let mut want: HashSet<PathBuf> = HashSet::new();
+        for (_, root) in &self.signature.folders {
+            if !root.exists() {
                 continue;
             }
-            match self.watcher.watch(folder, RecursiveMode::Recursive) {
+            for dir in collect_dirs(root, &self.signature.excludes) {
+                want.insert(dir);
+            }
+        }
+        // Исчезнувшие/исключённые каталоги убираем из учёта, чтобы при
+        // повторном появлении их снова можно было взять под наблюдение.
+        self.watched.retain(|path| want.contains(path));
+        let mut added = 0usize;
+        let mut failed = 0usize;
+        for dir in want {
+            if self.watched.contains(&dir) {
+                continue;
+            }
+            match self.watcher.watch(&dir, RecursiveMode::NonRecursive) {
                 Ok(()) => {
-                    self.watched.insert(folder.clone());
+                    self.watched.insert(dir);
+                    added += 1;
                 }
-                Err(err) => {
-                    log(
-                        &paths::log_path(),
-                        &format!(
-                            "WATCH: не удалось наблюдать {}: {err}",
-                            folder.display()
-                        ),
-                    );
-                }
+                Err(_) => failed += 1,
+            }
+        }
+        if added > 0 {
+            log(
+                &paths::log_path(),
+                &format!(
+                    "WATCH: под наблюдением каталогов: {} (добавлено {})",
+                    self.watched.len(),
+                    added
+                ),
+            );
+        }
+        if failed > 0 {
+            log(
+                &paths::log_path(),
+                &format!("WATCH: не удалось наблюдать каталогов: {failed}"),
+            );
+        }
+    }
+
+    pub fn watched_count(&self) -> usize {
+        self.watched.len()
+    }
+}
+
+/// Обходит дерево каталогов, не заходя в исключённые шаблонами и нечитаемые
+/// (read_dir вернул ошибку) и в симлинки.
+fn collect_dirs(root: &Path, excludes: &[String]) -> Vec<PathBuf> {
+    let mut result = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if let Ok(rel) = dir.strip_prefix(root) {
+            let rel = rel.to_string_lossy().replace('\\', "/");
+            if !rel.is_empty() && is_excluded(&rel, excludes) {
+                continue;
+            }
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        result.push(dir);
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+            if is_dir {
+                stack.push(path);
             }
         }
     }
+    result
 }
 
 impl Drop for FolderWatcher {
@@ -208,20 +264,34 @@ fn watch_loop(
 /// дереву и не исключён шаблонами.
 fn event_folder(path: &Path, sig: &WatchSignature) -> Option<String> {
     for (folder, root) in &sig.folders {
-        let Ok(rel) = path.strip_prefix(root) else {
+        if let Ok(rel) = path.strip_prefix(root) {
+            return folder_from_rel(folder, rel, sig);
+        }
+    }
+    // На macOS FSEvents может вернуть канонизированный путь (например,
+    // /private/tmp вместо /tmp) — пробуем сопоставить по каноническим корням.
+    let canon = std::fs::canonicalize(path).ok()?;
+    for (folder, root) in &sig.folders {
+        let Ok(canon_root) = std::fs::canonicalize(root) else {
             continue;
         };
-        let rel = rel.to_string_lossy().replace('\\', "/");
-        if rel.is_empty() {
-            return Some(folder.clone());
+        if let Ok(rel) = canon.strip_prefix(&canon_root) {
+            return folder_from_rel(folder, rel, sig);
         }
-        return if is_excluded(&rel, &sig.excludes) {
-            None
-        } else {
-            Some(folder.clone())
-        };
     }
     None
+}
+
+fn folder_from_rel(folder: &str, rel: &Path, sig: &WatchSignature) -> Option<String> {
+    let rel = rel.to_string_lossy().replace('\\', "/");
+    if rel.is_empty() {
+        return Some(folder.to_string());
+    }
+    if is_excluded(&rel, &sig.excludes) {
+        None
+    } else {
+        Some(folder.to_string())
+    }
 }
 
 /// Проверка пути по шаблонам исключений rclone (упрощённо: `*`, `?`, `**`).

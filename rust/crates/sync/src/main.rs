@@ -86,6 +86,11 @@ fn run(args: Args) -> Result<()> {
     status.set("pid", json!(std::process::id()));
     status.save()?;
     log(&paths::log_path(), "=== демон запущен (rust) ===");
+    // Флаги от предыдущего запуска (например, `now` от set-config перед
+    // перезапуском службы) не должны вызывать лишний полный цикл после
+    // первого обхода при старте.
+    let _ = fs::remove_file(paths::flags_dir().join("now"));
+    let _ = fs::remove_file(paths::flags_dir().join("watch-dirty"));
 
     let mut last_quota = Instant::now() - Duration::from_secs(3600);
     let suppress_watch = Arc::new(AtomicBool::new(false));
@@ -101,13 +106,6 @@ fn run(args: Args) -> Result<()> {
         let cfg = Config::load(&paths::config_path());
         status.set("interval", json!(cfg.interval_seconds));
         status.retain_folders(&cfg.folders);
-        update_watcher(
-            &mut folder_watcher,
-            &cfg,
-            &suppress_watch,
-            &syncing_folder,
-            &stop,
-        );
 
         if paths::flags_dir().join("pause").exists() {
             status.set("paused", json!(true));
@@ -118,6 +116,13 @@ fn run(args: Args) -> Result<()> {
             continue;
         }
         status.set("paused", json!(false));
+        update_watcher(
+            &mut folder_watcher,
+            &cfg,
+            &suppress_watch,
+            &syncing_folder,
+            &stop,
+        );
 
         if last_quota.elapsed() >= Duration::from_secs(900) {
             // Квота — отдельным вызовом rclone about (пока не критично для синхронизации).
@@ -130,6 +135,12 @@ fn run(args: Args) -> Result<()> {
             Wake::Stop => break,
         };
         let is_full = only.is_none();
+        if is_full {
+            // Полный цикл покрывает все папки: старые записи наблюдателя
+            // (накопленные до него) не должны запустить лишний частичный цикл.
+            pending_dirty.clear();
+            let _ = fs::remove_file(paths::flags_dir().join("watch-dirty"));
+        }
         if let Some(list) = &only {
             log(
                 &paths::log_path(),
@@ -237,8 +248,9 @@ fn update_watcher(
                 log(
                     &paths::log_path(),
                     &format!(
-                        "WATCH: наблюдение включено (папок: {}, задержка {} мс)",
+                        "WATCH: наблюдение включено (папок: {}, под наблюдением каталогов: {}, задержка {} мс)",
                         watcher.signature.folders.len(),
+                        watcher.watched_count(),
                         watcher.signature.debounce_ms
                     ),
                 );

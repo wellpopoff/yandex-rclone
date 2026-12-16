@@ -9,7 +9,7 @@
         "Icon": "folder-cloud",
         "Category": "Network",
         "License": "GPL-2.0+",
-        "Version": "2.0.11",
+        "Version": "2.0.12",
         "Authors": [
             {
                 "Name": "yandex-rclone"

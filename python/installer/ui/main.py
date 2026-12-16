@@ -139,7 +139,7 @@ def main(argv: list[str]) -> int:
     app.setApplicationName("Яндекс.Диск")
     app.setApplicationDisplayName("Установка Яндекс.Диска")
 
-    version = "2.0.11"
+    version = "2.0.12"
     try:
         with open(os.path.join(payload, "VERSION"), encoding="utf-8") as fh:
             version = fh.read().strip() or version
