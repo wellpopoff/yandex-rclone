@@ -1041,14 +1041,15 @@ fn write_config(
         ("maxDelete", json!(50)),
         ("maxDeleteSize", json!("1G")),
         ("maxLock", json!("2m")),
-        ("transfers", json!(4)),
-        ("checkers", json!(8)),
+        ("transfers", json!(2)),
+        ("checkers", json!(2)),
         ("tpslimit", json!(8)),
         ("modifyWindow", json!("2s")),
         ("trackRenames", json!(true)),
         ("trackRenamesStrategy", json!("modtime")),
         ("watch", json!(true)),
         ("watchDebounceMs", json!(3000)),
+        ("watchCooldownSeconds", json!(120)),
         ("createEmptyDirs", json!(true)),
         ("deleteEmptyFolders", json!(false)),
         ("skipAfterFailures", json!(3)),
@@ -1086,7 +1087,7 @@ fn write_config(
 }
 
 fn interval_seconds(args: &Args) -> i64 {
-    let minutes = args.interval.parse::<i64>().unwrap_or(10).max(1);
+    let minutes = args.interval.parse::<i64>().unwrap_or(30).max(1);
     minutes * 60
 }
 
@@ -1221,7 +1222,7 @@ fn write_unit(_args: &Args, workdir: &Path, p: &Paths) -> Result<()> {
     } else {
         format!(
             "[Unit]\nDescription=Yandex.Disk two-way sync via rclone bisync\nAfter=network-online.target\n\n\
-             [Service]\nType=simple\nExecStart={}/.local/bin/yandex-rclone-sync\nRestart=on-failure\nRestartSec=10\n\n\
+             [Service]\nType=simple\nExecStart={}/.local/bin/yandex-rclone-sync\nRestart=on-failure\nRestartSec=10\nNice=10\nIOSchedulingClass=idle\nCPUWeight=50\nIOWeight=50\n\n\
              [Install]\nWantedBy=default.target\n",
             p.prefix.display()
         )

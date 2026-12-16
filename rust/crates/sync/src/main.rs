@@ -99,6 +99,8 @@ fn run(args: Args) -> Result<()> {
     let syncing_folder: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let mut folder_watcher: Option<FolderWatcher> = None;
     let mut pending_dirty: HashSet<String> = HashSet::new();
+    let mut history: HashMap<String, FolderHistory> = HashMap::new();
+    let mut hash_warned = false;
     let mut last_full: Option<Instant> = None;
     let mut last_cycle_end: Instant;
     let mut wake = Wake::Full;
@@ -123,6 +125,20 @@ fn run(args: Args) -> Result<()> {
             &syncing_folder,
             &stop,
         );
+
+        // hash перечитывает все файлы для md5 на каждом цикле — на HDD это
+        // главный источник нагрузки; предупреждаем один раз на конфигурацию.
+        if cfg.track_renames && cfg.track_renames_strategy == "hash" {
+            if !hash_warned {
+                log(
+                    &paths::log_path(),
+                    "WARN: trackRenamesStrategy=hash — rclone перечитывает все файлы для md5 на каждом цикле (на HDD это сильно нагружает диск); рекомендуется modtime",
+                );
+                hash_warned = true;
+            }
+        } else {
+            hash_warned = false;
+        }
 
         if last_quota.elapsed() >= Duration::from_secs(900) {
             // Квота — отдельным вызовом rclone about (пока не критично для синхронизации).
@@ -160,6 +176,7 @@ fn run(args: Args) -> Result<()> {
             args.dry_run,
             only.as_deref(),
             &syncing_folder,
+            &mut history,
         );
         sleep_cancellable(Duration::from_millis(500), &stop);
         if let Ok(mut active) = syncing_folder.lock() {
@@ -178,6 +195,7 @@ fn run(args: Args) -> Result<()> {
             &cfg,
             &status,
             &mut pending_dirty,
+            &history,
             last_full,
             last_cycle_end,
             &stop,
@@ -266,9 +284,13 @@ fn update_watcher(
     }
 }
 
-/// Минимальная пауза после цикла перед следующим watcher-циклом: не даём
-/// непрерывным правкам запускать bisync сплошным потоком.
-const WATCH_COOLDOWN: Duration = Duration::from_secs(30);
+/// История последнего цикла папки — для адаптивной паузы перед следующим
+/// watcher-циклом (чтобы тяжёлые папки не синхронизировались сплошным потоком).
+#[derive(Clone, Copy)]
+struct FolderHistory {
+    last_end: Instant,
+    last_duration: Duration,
+}
 
 enum Wake {
     /// Полный цикл по всем папкам (интервал, `flags/now`).
@@ -306,12 +328,14 @@ fn wait_for_work(
     cfg: &Config,
     status: &Status,
     pending: &mut HashSet<String>,
+    history: &HashMap<String, FolderHistory>,
     last_full: Option<Instant>,
     last_cycle_end: Instant,
     stop: &Arc<AtomicBool>,
 ) -> Wake {
     let now_flag = paths::flags_dir().join("now");
     let pause_flag = paths::flags_dir().join("pause");
+    let base_cooldown = Duration::from_secs(cfg.watch_cooldown_seconds.clamp(30, 3600) as u64);
     loop {
         if stop.load(Ordering::Relaxed) {
             return Wake::Stop;
@@ -343,10 +367,31 @@ fn wait_for_work(
             pending.clear();
             return Wake::Full;
         }
-        if !pending.is_empty() && last_cycle_end.elapsed() >= WATCH_COOLDOWN {
-            let mut list: Vec<String> = pending.drain().collect();
-            list.sort();
-            return Wake::Partial(list);
+        if !pending.is_empty() {
+            let now = Instant::now();
+            let mut ready: Vec<String> = Vec::new();
+            for folder in pending.iter() {
+                let ready_at = match history.get(folder) {
+                    // Адаптивная пауза: не чаще, чем watchCooldownSeconds, и
+                    // не чаще, чем раз в две длительности последнего цикла
+                    // этой папки (duty cycle <= ~33%).
+                    Some(stat) => {
+                        let adaptive = std::cmp::max(base_cooldown, stat.last_duration * 2);
+                        stat.last_end + adaptive
+                    }
+                    None => last_cycle_end + base_cooldown,
+                };
+                if now >= ready_at {
+                    ready.push(folder.clone());
+                }
+            }
+            if !ready.is_empty() {
+                ready.sort();
+                for folder in &ready {
+                    pending.remove(folder);
+                }
+                return Wake::Partial(ready);
+            }
         }
         sleep_cancellable(Duration::from_millis(500), stop);
     }
@@ -398,6 +443,7 @@ fn cycle(
     dry_run: bool,
     only: Option<&[String]>,
     syncing: &Arc<Mutex<Option<String>>>,
+    history: &mut HashMap<String, FolderHistory>,
 ) -> Result<()> {
     // Состояние до цикла нужно, чтобы не повторять уведомление об одной и той
     // же ошибке каждые 10 минут.
@@ -571,6 +617,7 @@ fn cycle(
         if let Ok(mut active) = syncing.lock() {
             *active = Some(folder.clone());
         }
+        let folder_started = Instant::now();
         let requested = resync_all || resync_set.contains(&folder);
         let (mut ok, mut error, mut needs) = run_bisync(
             cfg, status, &folder, &remote, &local, requested, dry_run, stop,
@@ -623,6 +670,13 @@ fn cycle(
         if let Ok(mut active) = syncing.lock() {
             *active = None;
         }
+        history.insert(
+            folder.clone(),
+            FolderHistory {
+                last_end: Instant::now(),
+                last_duration: folder_started.elapsed(),
+            },
+        );
     }
 
     status.set("foldersDone", json!(total));

@@ -21,7 +21,7 @@ sys.path.insert(0, os.path.join(HERE, "bin"))
 try:
     VERSION = open(os.path.join(HERE, "VERSION"), encoding="utf-8").read().strip()
 except OSError:
-    VERSION = "2.0.12"
+    VERSION = "2.0.13"
 
 APP = [os.path.join("ui", "main.py")]
 DATA_FILES = ["ui", "share", "templates", "doc", "bin", "engine.py", "VERSION"]

@@ -3,6 +3,25 @@
 Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [Semantic Versioning](https://semver.org/lang/ru/).
 
+## [2.0.13] — 2026-12-16
+
+### Изменено
+
+- Дефолты под HDD/слабые ПК: `checkers`/`transfers` 2/2, `intervalSeconds`
+  1800 (30 мин) — в `Config::default`, установщике и UI-дефолтах.
+- Предупреждение при `trackRenamesStrategy=hash`: в журнале (`WARN` при
+  старте/смене настроек) и в настройках Rust/плазмоида — hash перечитывает
+  все файлы для md5 на каждом цикле и сильно нагружает HDD.
+- systemd-юнит службы: добавлены `IOSchedulingClass=idle`, `CPUWeight=50`,
+  `IOWeight=50` (к `Nice=10`) — и в шаблоне, и в fallback Rust-установщика.
+- Watcher: новый параметр `watchCooldownSeconds` (по умолчанию 120) и
+  адаптивная пауза перед частичным циклом папки:
+  `max(watchCooldownSeconds, 2 × длительность последнего цикла папки)` —
+  тяжёлые папки не синхронизируются сплошным потоком. Принудительный
+  `MAX_DELAY` при непрерывной записи увеличен с 30 с до 5 мин.
+- `watchCooldownSeconds` доступен в настройках Rust-версии, в настройках
+  плазмоида и через `control get-config`/`set-config`.
+
 ## [2.0.12] — 2026-12-16
 
 ### Исправлено

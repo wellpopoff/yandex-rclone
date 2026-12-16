@@ -23,7 +23,7 @@ pub const LOSER_VALUES: &[(&str, &str)] = &[
 
 pub const RENAME_STRATEGY_VALUES: &[(&str, &str)] = &[
     ("modtime", "По времени изменения (быстро)"),
-    ("hash", "По содержимому, md5 (медленно)"),
+    ("hash", "По содержимому, md5 (медленно, читает все файлы)"),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -62,6 +62,7 @@ pub struct SettingsForm {
     pub track_renames_strategy: String,
     pub watch: bool,
     pub watch_debounce_ms: i64,
+    pub watch_cooldown_seconds: i64,
     pub create_empty_dirs: bool,
     pub delete_empty_folders: bool,
     pub local_root: String,
@@ -96,9 +97,9 @@ impl Default for SettingsForm {
     fn default() -> Self {
         Self {
             tab: SettingsTab::Main,
-            interval_min: 10,
-            transfers: 4,
-            checkers: 8,
+            interval_min: 30,
+            transfers: 2,
+            checkers: 2,
             tpslimit: 4,
             modify_window: "2s".into(),
             bwlimit: String::new(),
@@ -106,6 +107,7 @@ impl Default for SettingsForm {
             track_renames_strategy: "modtime".into(),
             watch: true,
             watch_debounce_ms: 3000,
+            watch_cooldown_seconds: 120,
             create_empty_dirs: true,
             delete_empty_folders: false,
             local_root: String::new(),
@@ -182,9 +184,9 @@ impl SettingsForm {
             .unwrap_or_default();
         Self {
             tab: SettingsTab::Main,
-            interval_min: (as_i64(cfg, "intervalSeconds", 600) / 60).max(1),
-            transfers: as_i64(cfg, "transfers", 4),
-            checkers: as_i64(cfg, "checkers", 8),
+            interval_min: (as_i64(cfg, "intervalSeconds", 1800) / 60).max(1),
+            transfers: as_i64(cfg, "transfers", 2),
+            checkers: as_i64(cfg, "checkers", 2),
             tpslimit: as_i64(cfg, "tpslimit", 4),
             modify_window: as_str(cfg, "modifyWindow", "2s"),
             bwlimit: as_str(cfg, "bwlimit", ""),
@@ -192,6 +194,7 @@ impl SettingsForm {
             track_renames_strategy: as_str(cfg, "trackRenamesStrategy", "modtime"),
             watch: as_bool(cfg, "watch", true),
             watch_debounce_ms: as_i64(cfg, "watchDebounceMs", 3000),
+            watch_cooldown_seconds: as_i64(cfg, "watchCooldownSeconds", 120),
             create_empty_dirs: as_bool(cfg, "createEmptyDirs", true),
             delete_empty_folders: as_bool(cfg, "deleteEmptyFolders", false),
             local_root: as_str(cfg, "localRoot", ""),
@@ -288,6 +291,7 @@ impl SettingsForm {
             "trackRenamesStrategy": self.track_renames_strategy,
             "watch": self.watch,
             "watchDebounceMs": self.watch_debounce_ms.clamp(500, 60_000),
+            "watchCooldownSeconds": self.watch_cooldown_seconds.clamp(30, 3600),
             "createEmptyDirs": self.create_empty_dirs,
             "deleteEmptyFolders": self.delete_empty_folders,
             "localRoot": self.local_root.trim(),
@@ -403,6 +407,13 @@ impl SettingsForm {
                         }
                     });
             });
+            if self.track_renames_strategy == "hash" {
+                ui.colored_label(
+                    egui::Color32::from_rgb(220, 120, 60),
+                    "hash перечитывает все файлы для md5 на каждом цикле — \
+                     на HDD это сильно нагружает диск. Рекомендуется modtime.",
+                );
+            }
         }
         ui.checkbox(
             &mut self.watch,
@@ -413,6 +424,12 @@ impl SettingsForm {
                 ui.label("Задержка наблюдения, мс:");
                 ui.add(
                     egui::DragValue::new(&mut self.watch_debounce_ms).range(500..=60_000),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label("Пауза между циклами наблюдения, сек:");
+                ui.add(
+                    egui::DragValue::new(&mut self.watch_cooldown_seconds).range(30..=3600),
                 );
             });
         }
@@ -684,6 +701,7 @@ mod tests {
                 "trackRenamesStrategy": "hash",
                 "watch": false,
                 "watchDebounceMs": 5000,
+                "watchCooldownSeconds": 600,
                 "links": {
                     "enabled": false,
                     "copyToClipboard": false,
@@ -706,6 +724,7 @@ mod tests {
         assert_eq!(form.track_renames_strategy, "hash");
         assert!(!form.watch);
         assert_eq!(form.watch_debounce_ms, 5000);
+        assert_eq!(form.watch_cooldown_seconds, 600);
         assert!(!form.links_enabled);
         assert!(!form.links_copy);
         assert!(!form.links_upload);
@@ -720,6 +739,7 @@ mod tests {
         assert_eq!(patch["trackRenamesStrategy"], "hash");
         assert_eq!(patch["watch"], false);
         assert_eq!(patch["watchDebounceMs"], 5000);
+        assert_eq!(patch["watchCooldownSeconds"], 600);
         assert_eq!(patch["links"]["enabled"], false);
         assert_eq!(patch["integration"]["panelWidget"], "off");
         assert_eq!(patch["integration"]["desktopShortcut"], true);

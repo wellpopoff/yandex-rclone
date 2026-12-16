@@ -51,7 +51,7 @@ KCM.SimpleKCM {
     readonly property var renameStrategyValues: ["modtime", "hash"]
     readonly property var renameStrategyLabels: [
         "По времени изменения (быстро)",
-        "По содержимому, md5 (медленно)"
+        "По содержимому, md5 (медленно, читает все файлы)"
     ]
 
     readonly property string toolPath: {
@@ -132,9 +132,9 @@ KCM.SimpleKCM {
         root.autostartInitial = !!parsed.serviceEnabled;
         autostartCheck.checked = root.autostartInitial;
 
-        intervalSpin.value = Math.max(1, Math.round((Number(cfg.intervalSeconds) || 600) / 60));
-        transfersSpin.value = Number(cfg.transfers) || 4;
-        checkersSpin.value = Number(cfg.checkers) || 8;
+        intervalSpin.value = Math.max(1, Math.round((Number(cfg.intervalSeconds) || 1800) / 60));
+        transfersSpin.value = Number(cfg.transfers) || 2;
+        checkersSpin.value = Number(cfg.checkers) || 2;
         tpsSpin.value = Number(cfg.tpslimit) || 0;
         modifyWindowField.text = cfg.modifyWindow || "2s";
         bwlimitField.text = cfg.bwlimit || "";
@@ -142,6 +142,7 @@ KCM.SimpleKCM {
         renameStrategyCombo.currentIndex = Math.max(0, root.renameStrategyValues.indexOf(cfg.trackRenamesStrategy || "modtime"));
         watchCheck.checked = cfg.watch !== false;
         watchDebounceSpin.value = Number(cfg.watchDebounceMs) || 3000;
+        watchCooldownSpin.value = Number(cfg.watchCooldownSeconds) || 120;
         emptyDirsCheck.checked = cfg.createEmptyDirs !== false;
         deleteEmptyFoldersCheck.checked = cfg.deleteEmptyFolders === true;
         localRootField.text = cfg.localRoot || "";
@@ -198,6 +199,7 @@ KCM.SimpleKCM {
             trackRenamesStrategy: root.renameStrategyValues[renameStrategyCombo.currentIndex] || "modtime",
             watch: watchCheck.checked,
             watchDebounceMs: Math.round(watchDebounceSpin.value),
+            watchCooldownSeconds: Math.round(watchCooldownSpin.value),
             createEmptyDirs: emptyDirsCheck.checked,
             deleteEmptyFolders: deleteEmptyFoldersCheck.checked,
             localRoot: localRootField.text.trim(),
@@ -386,6 +388,16 @@ KCM.SimpleKCM {
                     onActivated: root.markDirty()
                 }
 
+                QQC2.Label {
+                    Layout.fillWidth: true
+                    visible: trackRenamesCheck.checked
+                        && root.renameStrategyValues[renameStrategyCombo.currentIndex] === "hash"
+                    text: "hash перечитывает все файлы для md5 на каждом цикле — на HDD это сильно нагружает диск. Рекомендуется modtime."
+                    color: Kirigami.Theme.negativeTextColor
+                    wrapMode: Text.Wrap
+                    Kirigami.FormData.isSection: true
+                }
+
                 QQC2.CheckBox {
                     id: watchCheck
                     text: "Наблюдать за файлами (мгновенная синхронизация)"
@@ -401,6 +413,17 @@ KCM.SimpleKCM {
                     editable: true
                     enabled: watchCheck.checked
                     Kirigami.FormData.label: "Задержка наблюдения, мс:"
+                    onValueChanged: root.markDirty()
+                }
+
+                QQC2.SpinBox {
+                    id: watchCooldownSpin
+                    from: 30
+                    to: 3600
+                    stepSize: 30
+                    editable: true
+                    enabled: watchCheck.checked
+                    Kirigami.FormData.label: "Пауза между циклами наблюдения, сек:"
                     onValueChanged: root.markDirty()
                 }
 

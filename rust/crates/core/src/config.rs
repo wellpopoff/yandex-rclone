@@ -48,6 +48,7 @@ pub struct Config {
     pub track_renames_strategy: String,
     pub watch: bool,
     pub watch_debounce_ms: i64,
+    pub watch_cooldown_seconds: i64,
     pub create_empty_dirs: bool,
     pub delete_empty_folders: bool,
     pub skip_after_failures: i64,
@@ -67,7 +68,7 @@ impl Default for Config {
             local_root: "~/YandexDisk".into(),
             require_mount: String::new(),
             folders: Vec::new(),
-            interval_seconds: 600,
+            interval_seconds: 1800,
             bwlimit: String::new(),
             conflict_resolve: "none".into(),
             conflict_loser: "pathname".into(),
@@ -75,14 +76,15 @@ impl Default for Config {
             max_delete: 100,
             max_delete_size: "1G".into(),
             max_lock: "2m".into(),
-            transfers: 4,
-            checkers: 8,
+            transfers: 2,
+            checkers: 2,
             tpslimit: 4,
             modify_window: "2s".into(),
             track_renames: true,
             track_renames_strategy: "modtime".into(),
             watch: true,
             watch_debounce_ms: 3000,
+            watch_cooldown_seconds: 120,
             create_empty_dirs: true,
             delete_empty_folders: false,
             skip_after_failures: 3,
@@ -148,6 +150,7 @@ impl Config {
             "modtime".to_string()
         };
         self.watch_debounce_ms = self.watch_debounce_ms.clamp(500, 60_000);
+        self.watch_cooldown_seconds = self.watch_cooldown_seconds.clamp(30, 3600);
     }
 
     pub fn local_root_path(&self) -> PathBuf {
@@ -208,9 +211,11 @@ mod tests {
         let value = serde_json::to_value(Config::default()).unwrap();
         assert_eq!(value["watch"], true);
         assert_eq!(value["watchDebounceMs"], 3000);
+        assert_eq!(value["watchCooldownSeconds"], 120);
         assert_eq!(value["trackRenamesStrategy"], "modtime");
-        assert_eq!(value["transfers"], 4);
-        assert_eq!(value["checkers"], 8);
+        assert_eq!(value["transfers"], 2);
+        assert_eq!(value["checkers"], 2);
+        assert_eq!(value["intervalSeconds"], 1800);
     }
 
     #[test]
@@ -218,19 +223,23 @@ mod tests {
         let mut cfg = Config {
             track_renames_strategy: "bogus".into(),
             watch_debounce_ms: 10,
+            watch_cooldown_seconds: 5,
             ..Config::default()
         };
         cfg.normalize();
         assert_eq!(cfg.track_renames_strategy, "modtime");
         assert_eq!(cfg.watch_debounce_ms, 500);
+        assert_eq!(cfg.watch_cooldown_seconds, 30);
 
         let mut cfg = Config {
             track_renames_strategy: "hash".into(),
             watch_debounce_ms: 999_999,
+            watch_cooldown_seconds: 999_999,
             ..Config::default()
         };
         cfg.normalize();
         assert_eq!(cfg.track_renames_strategy, "hash");
         assert_eq!(cfg.watch_debounce_ms, 60_000);
+        assert_eq!(cfg.watch_cooldown_seconds, 3600);
     }
 }

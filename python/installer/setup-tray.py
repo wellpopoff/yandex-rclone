@@ -20,7 +20,7 @@ sys.path.insert(0, os.path.join(HERE, "bin"))
 try:
     VERSION = open(os.path.join(HERE, "VERSION"), encoding="utf-8").read().strip()
 except OSError:
-    VERSION = "2.0.12"
+    VERSION = "2.0.13"
 
 APP = [os.path.join("bin", "yandex-rclone-tray-macos")]
 DATA_FILES = [os.path.join("bin", "yandex_rclone_platform.py")]

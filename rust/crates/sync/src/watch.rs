@@ -22,7 +22,9 @@ use yandex_rclone_core::paths;
 
 /// Максимальная задержка перед запуском цикла при непрерывных изменениях:
 /// иначе бесконечная запись в папку (логи, сборки) никогда не даст «затишья».
-const MAX_DELAY: Duration = Duration::from_secs(30);
+/// 5 минут: частые принудительные синки на HDD сильно нагружают диск, а
+/// адаптивная пауза между частичными циклами всё равно соблюдается.
+const MAX_DELAY: Duration = Duration::from_secs(300);
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct WatchSignature {

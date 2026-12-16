@@ -13,6 +13,9 @@ ExecStart=@PYTHON@ %h/.local/bin/yandex-rclone-sync
 Restart=on-failure
 RestartSec=10
 Nice=10
+IOSchedulingClass=idle
+CPUWeight=50
+IOWeight=50
 
 [Install]
 WantedBy=default.target
