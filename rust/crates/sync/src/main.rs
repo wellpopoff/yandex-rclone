@@ -89,6 +89,9 @@ fn run(args: Args) -> Result<()> {
 
     let mut last_quota = Instant::now() - Duration::from_secs(3600);
     let suppress_watch = Arc::new(AtomicBool::new(false));
+    // Имя папки, которую прямо сейчас обрабатывает bisync: её собственные
+    // события (скачанные файлы) игнорируем, а правки в остальных папках копим.
+    let syncing_folder: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let mut folder_watcher: Option<FolderWatcher> = None;
     let mut pending_dirty: HashSet<String> = HashSet::new();
     let mut last_full: Option<Instant> = None;
@@ -98,7 +101,13 @@ fn run(args: Args) -> Result<()> {
         let cfg = Config::load(&paths::config_path());
         status.set("interval", json!(cfg.interval_seconds));
         status.retain_folders(&cfg.folders);
-        update_watcher(&mut folder_watcher, &cfg, &suppress_watch, &stop);
+        update_watcher(
+            &mut folder_watcher,
+            &cfg,
+            &suppress_watch,
+            &syncing_folder,
+            &stop,
+        );
 
         if paths::flags_dir().join("pause").exists() {
             status.set("paused", json!(true));
@@ -129,11 +138,22 @@ fn run(args: Args) -> Result<()> {
         }
 
         // События наблюдения во время цикла — это почти всегда наши же
-        // скачанные файлы; не даём им запустить лишний цикл. Небольшая пауза
-        // после цикла даёт событиям bisync «осесть».
+        // скачанные файлы; игнорируем только папку, которую обрабатывает
+        // bisync (см. syncing_folder), а правки в остальных папках копим.
+        // Небольшая пауза после цикла даёт событиям bisync «осесть».
         suppress_watch.store(true, Ordering::Relaxed);
-        let cycle_result = cycle(&cfg, &mut status, &stop, args.dry_run, only.as_deref());
+        let cycle_result = cycle(
+            &cfg,
+            &mut status,
+            &stop,
+            args.dry_run,
+            only.as_deref(),
+            &syncing_folder,
+        );
         sleep_cancellable(Duration::from_millis(500), &stop);
+        if let Ok(mut active) = syncing_folder.lock() {
+            *active = None;
+        }
         suppress_watch.store(false, Ordering::Relaxed);
         cycle_result?;
         last_cycle_end = Instant::now();
@@ -184,6 +204,7 @@ fn update_watcher(
     slot: &mut Option<FolderWatcher>,
     cfg: &Config,
     suppress: &Arc<AtomicBool>,
+    syncing_folder: &Arc<Mutex<Option<String>>>,
     stop: &Arc<AtomicBool>,
 ) {
     if !cfg.watch {
@@ -206,7 +227,12 @@ fn update_watcher(
         None => true,
     };
     if need_new {
-        match FolderWatcher::start(signature, suppress.clone(), stop.clone()) {
+        match FolderWatcher::start(
+            signature,
+            suppress.clone(),
+            syncing_folder.clone(),
+            stop.clone(),
+        ) {
             Ok(watcher) => {
                 log(
                     &paths::log_path(),
@@ -244,10 +270,17 @@ enum Wake {
 /// (`flags/watch-dirty`, по одной JSON-строке на папку).
 fn take_watch_dirty() -> Vec<String> {
     let path = paths::flags_dir().join("watch-dirty");
-    let Ok(text) = fs::read_to_string(&path) else {
+    if !path.exists() {
         return Vec::new();
-    };
-    let _ = fs::remove_file(&path);
+    }
+    // Переименовываем перед чтением: наблюдатель, дописывающий файл,
+    // не потеряет свои строки из-за удаления между read и remove.
+    let tmp = paths::flags_dir().join(format!("watch-dirty.take-{}", std::process::id()));
+    if fs::rename(&path, &tmp).is_err() {
+        return Vec::new();
+    }
+    let text = fs::read_to_string(&tmp).unwrap_or_default();
+    let _ = fs::remove_file(&tmp);
     text.lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
@@ -352,12 +385,15 @@ fn cycle(
     stop: &Arc<AtomicBool>,
     dry_run: bool,
     only: Option<&[String]>,
+    syncing: &Arc<Mutex<Option<String>>>,
 ) -> Result<()> {
     // Состояние до цикла нужно, чтобы не повторять уведомление об одной и той
     // же ошибке каждые 10 минут.
     let previous_state = status.get_str("state").unwrap_or_default();
     apply_conflict_requests(status);
-    let request = read_resync();
+    // flags/resync читаем только в полном цикле: частичный (по watcher) не
+    // должен «съесть» запрос на пересинхронизацию других папок.
+    let request = if only.is_none() { read_resync() } else { None };
     let resync_all = request.as_ref().and_then(Value::as_str) == Some("all");
     let resync_set: HashSet<String> = request
         .as_ref()
@@ -520,6 +556,9 @@ fn cycle(
             return Ok(());
         }
         status.set("folder", json!(folder));
+        if let Ok(mut active) = syncing.lock() {
+            *active = Some(folder.clone());
+        }
         let requested = resync_all || resync_set.contains(&folder);
         let (mut ok, mut error, mut needs) = run_bisync(
             cfg, status, &folder, &remote, &local, requested, dry_run, stop,
@@ -568,6 +607,9 @@ fn cycle(
             status.folder(&folder, state, Some(&error), None);
             status.set("lastError", json!(error));
             status.set("lastErrorTime", json!(now_iso()));
+        }
+        if let Ok(mut active) = syncing.lock() {
+            *active = None;
         }
     }
 

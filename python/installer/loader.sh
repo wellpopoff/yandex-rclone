@@ -117,7 +117,7 @@ PY
 fi
 
 case "${1:-}" in
-    --version) cat "$WORKDIR/VERSION" 2>/dev/null || echo "2.0.10"; exit 0 ;;
+    --version) cat "$WORKDIR/VERSION" 2>/dev/null || echo "2.0.11"; exit 0 ;;
 esac
 
 # ---------- выбор python для Qt ----------

@@ -278,12 +278,20 @@ fn cmd_set_config(payload: &str) -> Result<Value> {
         .as_object()
         .ok_or_else(|| anyhow!("ожидался объект"))?;
     let mut raw = read_raw_config();
+    let old_remote = raw.get("remote").cloned();
+    let old_root = raw.get("remoteRoot").cloned();
     for (key, value) in obj {
         raw.insert(key.clone(), value.clone());
     }
     normalize_raw_folders(&mut raw);
     normalize_raw_excludes(&mut raw);
+    let remote_changed =
+        raw.get("remote") != old_remote.as_ref() || raw.get("remoteRoot") != old_root.as_ref();
     write_json(&paths::config_path(), &Value::Object(raw))?;
+    // Кэш папок облака привязан к remote/remoteRoot — при их смене сбрасываем.
+    if remote_changed {
+        let _ = fs::remove_file(paths::cloud_cache());
+    }
     wake_daemon();
     Ok(json!({"ok": true}))
 }

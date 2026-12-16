@@ -13,7 +13,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -44,6 +44,7 @@ impl FolderWatcher {
     pub fn start(
         signature: WatchSignature,
         suppress: Arc<AtomicBool>,
+        syncing: Arc<Mutex<Option<String>>>,
         daemon_stop: Arc<AtomicBool>,
     ) -> Result<Self> {
         let (tx, rx) = mpsc::channel::<notify::Result<Event>>();
@@ -57,7 +58,7 @@ impl FolderWatcher {
         let sig = signature.clone();
         let join = thread::Builder::new()
             .name("file-watch".into())
-            .spawn(move || watch_loop(rx, sig, suppress, thread_stop, daemon_stop))
+            .spawn(move || watch_loop(rx, sig, suppress, syncing, thread_stop, daemon_stop))
             .context("не удалось запустить поток наблюдения")?;
 
         let mut result = Self {
@@ -109,6 +110,7 @@ fn watch_loop(
     rx: mpsc::Receiver<notify::Result<Event>>,
     sig: WatchSignature,
     suppress: Arc<AtomicBool>,
+    syncing: Arc<Mutex<Option<String>>>,
     thread_stop: Arc<AtomicBool>,
     daemon_stop: Arc<AtomicBool>,
 ) {
@@ -122,16 +124,27 @@ fn watch_loop(
     while !thread_stop.load(Ordering::Relaxed) && !daemon_stop.load(Ordering::Relaxed) {
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(Ok(event)) => {
-                if suppress.load(Ordering::Relaxed) {
-                    // События от собственных записей bisync (скачанные файлы).
+                if matches!(event.kind, EventKind::Access(_) | EventKind::Other) {
                     continue;
                 }
-                if matches!(event.kind, EventKind::Access(_) | EventKind::Other) {
+                let suppressed = suppress.load(Ordering::Relaxed);
+                let active: Option<String> = if suppressed {
+                    syncing.lock().ok().and_then(|guard| guard.clone())
+                } else {
+                    None
+                };
+                if suppressed && active.is_none() {
+                    // Между папками/после цикла — это шум самого bisync.
                     continue;
                 }
                 let mut relevant = false;
                 for path in &event.paths {
                     if let Some(folder) = event_folder(path, &sig) {
+                        // Скачанные файлы текущей папки не считаем правками;
+                        // события остальных папок копим даже во время цикла.
+                        if active.as_deref() == Some(folder.as_str()) {
+                            continue;
+                        }
                         dirty.insert(folder);
                         relevant = true;
                     }
@@ -148,12 +161,22 @@ fn watch_loop(
             Err(RecvTimeoutError::Disconnected) => break,
         }
 
-        if suppress.load(Ordering::Relaxed) || pause_flag.exists() {
-            // Пока идёт цикл или синхронизация на паузе — копить нечего.
+        if pause_flag.exists() {
+            // Пока синхронизация на паузе — копить нечего.
             deadline = None;
             first_event = None;
             dirty.clear();
             continue;
+        }
+        if suppress.load(Ordering::Relaxed) {
+            let active = syncing.lock().ok().and_then(|guard| guard.clone());
+            if active.is_none() {
+                // Пауза после цикла: события bisync «оседают».
+                deadline = None;
+                first_event = None;
+                dirty.clear();
+                continue;
+            }
         }
         if let Some(due_at) = deadline {
             let timed_out = first_event
