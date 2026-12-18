@@ -18,10 +18,15 @@ $Project = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)   # rust/packag
 $Windows = Join-Path $Project "installer"
 $Dist = Join-Path $Windows "dist"
 $Manifest = Join-Path $Project "rust\Cargo.toml"
+$VersionFile = Join-Path $Project "python\installer\VERSION"
 
-if (-not (Test-Path $Manifest)) {
+if (-not (Test-Path -LiteralPath $Manifest)) {
     throw "Rust workspace not found: $Manifest"
 }
+if (-not (Test-Path -LiteralPath $VersionFile)) {
+    throw "VERSION not found: $VersionFile"
+}
+$Version = (Get-Content -LiteralPath $VersionFile -Encoding UTF8 -Raw).Trim()
 
 # --- cargo ---
 $Cargo = $env:CARGO
@@ -124,11 +129,24 @@ if (-not $SkipInno) {
         if ($found) { $iscc = [pscustomobject]@{ Source = $found } }
     }
     if ($iscc) {
-        & $iscc.Source (Join-Path $Windows "windows\YandexDiskRclone.iss")
+        & $iscc.Source "/DMyAppVersion=$Version" (Join-Path $Windows "windows\YandexDiskRclone.iss")
         if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed" }
     } else {
         Write-Warning "iscc.exe not found - skipping installer build"
     }
 }
-
+$SetupPath = Join-Path $Dist ("YandexDiskRclone-Setup-{0}.exe" -f $Version)
+if (Test-Path -LiteralPath $SetupPath) {
+    $Hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $SetupPath).Hash.ToLower()
+    $SumsPath = Join-Path $Dist "SHA256SUMS"
+    $Name = Split-Path -Leaf $SetupPath
+    $lines = @()
+    if (Test-Path -LiteralPath $SumsPath) {
+        $lines = @(Get-Content -LiteralPath $SumsPath -Encoding UTF8 |
+            Where-Object { $_ -and ($_ -notmatch [regex]::Escape($Name)) })
+    }
+    $lines += ("{0}  {1}" -f $Hash, $Name)
+    Set-Content -LiteralPath $SumsPath -Value $lines -Encoding UTF8
+    Write-Host "SHA256: $Hash  $Name"
+}
 Write-Host "Done. Output: $Dist"

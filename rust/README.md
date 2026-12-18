@@ -15,16 +15,21 @@ Rust-бинари совместимы с текущими файлами сос
       pick-folder, панель, handoff.
 - [x] `link` — `--copy`/`--open`/`--unlink`/`--pick-file`/`--pick-dir`/`--diagnose`.
 - [x] `tray` — все платформы: Linux SNI (`ksni`), Windows (Win32
-      `Shell_NotifyIcon`), macOS (`tray-icon` + `winit`, menu bar).
+      `Shell_NotifyIcon`: расширенное меню, статус/прогресс, панель по клику),
+      macOS (`tray-icon` + `winit`, menu bar).
 - [x] `setup-oauth` / `setup-webdav` — OAuth через `rclone authorize` + `config create`,
       WebDAV через `obscure` + `config create`; на Windows — WinForms-диалоги.
 - [x] `installer` — движок: Linux (systemd/плазмоид/servicemenu), macOS
       (LaunchAgent/Application Support), Windows (Programs, реестр, контекстное
       меню, запуск sync/трея); `--stage check|folders|install|uninstall --json`.
-- [x] `installer-gui` — egui/eframe, пошаговый мастер; принимает
-      `--payload`/`--prefix` от Inno Setup.
+- [x] `installer-gui` — egui/eframe, пошаговый мастер и окно-панель
+      (`--panel`): статус, папки, конфликты, пропущенные, обновления, настройки.
+- [x] Windows-версия на Rust: сборка по умолчанию
+      `powershell -File scripts\build-windows.ps1`, автообновление через
+      GitHub Releases (`YandexDiskRclone-Setup-<версия>.exe` + SHA256SUMS).
 - [x] Интеграция в сборочные скрипты: `bash scripts/build-linux.sh --rust`,
-      `bash scripts/build-mac.sh --rust`, `powershell -File scripts\build-windows.ps1 -Rust`.
+      `bash scripts/build-mac.sh --rust`,
+      `powershell -File scripts\build-windows.ps1` (`-Python` — legacy).
 - [x] macOS: Finder Quick Action для публичных ссылок (Automator workflow,
       `control link-menu on|off`).
 
@@ -36,6 +41,13 @@ macOS (только Rust, launchd, ограничения): см. [`../docs/RUST
 bash scripts/build-rust.sh
 # или напрямую:
 cargo build --release --manifest-path rust/Cargo.toml
+```
+
+Windows (Rust + Inno Setup, по умолчанию):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1
+# результат: installer\dist\YandexDiskRclone-Setup-<версия>.exe + SHA256SUMS
 ```
 
 Бинарь: `target/release/yandex-rclone-sync` (или `$CARGO_TARGET_DIR/release/...`).
@@ -74,16 +86,17 @@ Rust-вариант включается флагом; по умолчанию �
 ```sh
 bash scripts/build-linux.sh --rust [OUT]     # Linux .run на Rust
 bash scripts/build-mac.sh   --rust [OUT]     # macOS-пакет на Rust
-powershell -File scripts\build-windows.ps1 -Rust   # Windows (заготовка)
+powershell -File scripts\build-windows.ps1   # Windows (Rust + Inno Setup)
+powershell -File scripts\build-windows.ps1 -Python  # legacy Python/Qt
 ```
 
 Общая часть — `python/installer/rust-build.sh` (cargo, каталог сборки вне проекта,
 раскладка payload). Каталог сборки: `$CARGO_TARGET_DIR` или кэш платформы.
 
-Windows: `scripts/build-windows.ps1` без `-Rust` собирает Python-версию из
-`installer/windows/`, с `-Rust` — вызывает `rust/packaging/build-windows.ps1`:
-Rust-бинари + Inno Setup, затем `YandexDiskConfigurator.exe` ставит файлы,
-реестр и запускает sync/трей.
+Windows: `scripts/build-windows.ps1` без флага собирает Rust-версию
+(`rust/packaging/build-windows.ps1`): cargo (статический CRT), Inno Setup,
+`installer\dist\YandexDiskRclone-Setup-<версия>.exe` и `SHA256SUMS`.
+Флаг `-Python` оставлен для устаревшей Python/Qt-сборки из `installer\windows\`.
 
 ## Структура репозитория
 

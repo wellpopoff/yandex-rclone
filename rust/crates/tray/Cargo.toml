@@ -16,6 +16,7 @@ ksni = { version = "0.3", default-features = false, features = ["blocking", "asy
 
 [target.'cfg(windows)'.dependencies]
 yandex-rclone-core = { path = "../core" }
+serde_json.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 yandex-rclone-core = { path = "../core" }

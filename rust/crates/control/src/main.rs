@@ -822,6 +822,20 @@ fn cmd_open_web() -> Result<Value> {
 }
 
 fn cmd_settings() -> Result<Value> {
+    // На Windows конфигуратор установлен как YandexDiskConfigurator.exe и
+    // открывает панель управления (аналог настроек плазмоида).
+    if cfg!(windows) {
+        let exe = platform::app_path("YandexDiskConfigurator");
+        let exe = if exe.exists() {
+            exe
+        } else {
+            paths::install_dir().join("YandexDiskConfigurator.exe")
+        };
+        if exe.exists() {
+            let ok = platform::spawn_detached(&exe, &["--panel", "--tab", "settings"]);
+            return Ok(json!({"ok": ok, "gui": true}));
+        }
+    }
     // В KDE настройки живут в плазмоиде, но пункт меню приложений и старый
     // диалог должны открывать конфигуратор. В Linux-сборке это
     // yandex-rclone-installer-gui в режиме Configure.
@@ -1073,7 +1087,14 @@ fn rclone_path() -> String {
 }
 
 fn rclone_version() -> Option<String> {
-    let output = Command::new(rclone_path()).arg("version").output().ok()?;
+    let mut command = Command::new(rclone_path());
+    command.arg("version");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let output = command.output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -1096,10 +1117,14 @@ fn run_rclone(args: &[String], timeout_secs: u64) -> Result<Output> {
     #[cfg(not(target_os = "linux"))]
     {
         let _ = timeout_secs;
-        Command::new(rclone_path())
-            .args(args)
-            .output()
-            .context("не удалось запустить rclone")
+        let mut command = Command::new(rclone_path());
+        command.args(args);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000);
+        }
+        command.output().context("не удалось запустить rclone")
     }
 }
 

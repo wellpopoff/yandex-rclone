@@ -425,13 +425,7 @@ mod tests {
             event_folder(Path::new("/data/Docs/a/b.txt"), &sig),
             Some("Docs".into())
         );
-        assert_eq!(
-            event_folder(Path::new("/data/Docs/a/x.tmp"), &sig),
-            None
-        );
-        assert_eq!(
-            event_folder(Path::new("/data/Other/a.txt"), &sig),
-            None
-        );
+        assert_eq!(event_folder(Path::new("/data/Docs/a/x.tmp"), &sig), None);
+        assert_eq!(event_folder(Path::new("/data/Other/a.txt"), &sig), None);
     }
 }

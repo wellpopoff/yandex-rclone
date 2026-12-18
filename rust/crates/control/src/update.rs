@@ -15,15 +15,25 @@ use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use yandex_rclone_core::config::Config;
+use yandex_rclone_core::now_iso;
 use yandex_rclone_core::paths;
 use yandex_rclone_core::platform;
-use yandex_rclone_core::now_iso;
 
-const API_LATEST: &str =
-    "https://api.github.com/repos/wellpopoff/yandex-rclone/releases/latest";
+const API_LATEST: &str = "https://api.github.com/repos/wellpopoff/yandex-rclone/releases/latest";
 const DOWNLOAD_PREFIX: &str = "https://github.com/wellpopoff/yandex-rclone/releases/download/";
 const CHECK_INTERVAL_SECS: u64 = 24 * 3600;
 const USER_AGENT: &str = "yandex-rclone";
+
+/// Скрывает консольное окно дочерней программы на Windows.
+#[cfg_attr(not(windows), allow(unused_variables))]
+fn hidden(command: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+}
 
 fn now_secs() -> u64 {
     SystemTime::now()
@@ -88,14 +98,15 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
 }
 
 fn valid_version(version: &str) -> bool {
-    parse_version(version).is_some()
-        && version
-            .chars()
-            .all(|ch| ch.is_ascii_digit() || ch == '.')
+    parse_version(version).is_some() && version.chars().all(|ch| ch.is_ascii_digit() || ch == '.')
 }
 
-fn run_name_for(version: &str) -> String {
-    format!("yandex-rclone-install-rust-{version}.run")
+fn asset_name_for(version: &str) -> String {
+    if cfg!(windows) {
+        format!("YandexDiskRclone-Setup-{version}.exe")
+    } else {
+        format!("yandex-rclone-install-rust-{version}.run")
+    }
 }
 
 fn expected_asset_url(tag: &str, asset_name: &str) -> String {
@@ -107,7 +118,8 @@ fn is_sha256(text: &str) -> bool {
 }
 
 fn sha256_file(path: &Path) -> Result<String> {
-    let mut file = fs::File::open(path).with_context(|| format!("не открыть {}", path.display()))?;
+    let mut file =
+        fs::File::open(path).with_context(|| format!("не открыть {}", path.display()))?;
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
     loop {
@@ -123,19 +135,21 @@ fn sha256_file(path: &Path) -> Result<String> {
 
 fn curl_text(url: &str, timeout_secs: u64) -> Result<String> {
     let timeout = timeout_secs.to_string();
-    let output = Command::new("curl")
-        .args([
-            "-fsSL",
-            "--connect-timeout",
-            "10",
-            "--max-time",
-            &timeout,
-            "-H",
-            "Accept: application/vnd.github+json",
-            "-H",
-            &format!("User-Agent: {USER_AGENT}"),
-            url,
-        ])
+    let mut command = Command::new("curl");
+    command.args([
+        "-fsSL",
+        "--connect-timeout",
+        "10",
+        "--max-time",
+        &timeout,
+        "-H",
+        "Accept: application/vnd.github+json",
+        "-H",
+        &format!("User-Agent: {USER_AGENT}"),
+        url,
+    ]);
+    hidden(&mut command);
+    let output = command
         .output()
         .context("не удалось запустить curl (установлен ли он?)")?;
     if !output.status.success() {
@@ -242,7 +256,10 @@ fn output_tail(output: &Output) -> String {
     } else {
         stderr
     };
-    let lines: Vec<&str> = text.lines().filter(|line| !line.trim().is_empty()).collect();
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
     let tail = lines[lines.len().saturating_sub(4)..].join(" | ");
     if tail.chars().count() > 400 {
         tail.chars().take(400).collect()
@@ -251,6 +268,7 @@ fn output_tail(output: &Output) -> String {
     }
 }
 
+#[cfg(not(windows))]
 fn run_with_timeout(program: &str, args: &[&str], timeout_secs: u64) -> Result<Output> {
     #[cfg(target_os = "linux")]
     {
@@ -289,11 +307,7 @@ fn worker_busy_state(state: &Map<String, Value>) -> bool {
     )
 }
 
-fn set_worker_status(
-    state: &mut Map<String, Value>,
-    status: &str,
-    message: &str,
-) -> Result<()> {
+fn set_worker_status(state: &mut Map<String, Value>, status: &str, message: &str) -> Result<()> {
     state.insert("status".into(), json!(status));
     state.insert("message".into(), json!(message));
     state.insert("updatedAt".into(), json!(now_iso()));
@@ -323,8 +337,12 @@ pub fn cmd_check_update(args: &[String]) -> Result<Value> {
         }));
     }
     if if_due && !force && old_state.get("ok").and_then(Value::as_bool) == Some(true) {
-        let checked = old_state.get("checkedEpoch").and_then(Value::as_u64).unwrap_or(0);
-        let same_current = old_state.get("current").and_then(Value::as_str) == Some(current.as_str());
+        let checked = old_state
+            .get("checkedEpoch")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let same_current =
+            old_state.get("current").and_then(Value::as_str) == Some(current.as_str());
         if same_current && now_secs().saturating_sub(checked) < CHECK_INTERVAL_SECS {
             return Ok(json!({
                 "ok": true,
@@ -339,7 +357,8 @@ pub fn cmd_check_update(args: &[String]) -> Result<Value> {
 
     let fetched = (|| -> Result<Map<String, Value>> {
         let text = curl_text(API_LATEST, 20)?;
-        let release: Value = serde_json::from_str(&text).context("некорректный ответ GitHub API")?;
+        let release: Value =
+            serde_json::from_str(&text).context("некорректный ответ GitHub API")?;
         let tag = release
             .get("tag_name")
             .and_then(Value::as_str)
@@ -353,8 +372,12 @@ pub fn cmd_check_update(args: &[String]) -> Result<Value> {
         if tag != latest && tag != format!("v{latest}") {
             bail!("неожиданный тег релиза: {tag}");
         }
-        let release_tag = if tag.starts_with('v') { tag.as_str() } else { "" };
-        let run_name = run_name_for(&latest);
+        let release_tag = if tag.starts_with('v') {
+            tag.as_str()
+        } else {
+            ""
+        };
+        let run_name = asset_name_for(&latest);
         let assets = release
             .get("assets")
             .and_then(Value::as_array)
@@ -373,19 +396,35 @@ pub fn cmd_check_update(args: &[String]) -> Result<Value> {
         }
         // GitHub-тег у нас всегда с 'v'; если API вернул без него — URL всё равно
         // проверяем по фактическому тегу из ответа.
-        let tag_for_url = if release_tag.is_empty() { tag.as_str() } else { release_tag };
+        let available = is_newer(&latest, &current);
+        let tag_for_url = if release_tag.is_empty() {
+            tag.as_str()
+        } else {
+            release_tag
+        };
         let expected_url = expected_asset_url(tag_for_url, &run_name);
-        let asset_url = asset_url.ok_or_else(|| anyhow!("в релизе {tag} нет {run_name}"))?;
-        if asset_url != expected_url {
-            bail!("неожиданная ссылка на ассет: {asset_url}");
-        }
+        let asset_url = match asset_url {
+            Some(url) => {
+                if url != expected_url {
+                    bail!("неожиданная ссылка на ассет: {url}");
+                }
+                url
+            }
+            // Установленная версия уже не старее последнего релиза: ассет
+            // обновления не нужен (например, Windows-релиз ещё не опубликован).
+            None if !available => String::new(),
+            None => bail!("в релизе {tag} нет {run_name}"),
+        };
         let notes = release
             .get("body")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        let sha256 = fetch_release_checksum(&assets, tag_for_url, &run_name, &notes);
-        let available = is_newer(&latest, &current);
+        let sha256 = if asset_url.is_empty() {
+            None
+        } else {
+            fetch_release_checksum(&assets, tag_for_url, &run_name, &notes)
+        };
 
         let mut state = Map::new();
         state.insert("ok".into(), json!(true));
@@ -394,15 +433,27 @@ pub fn cmd_check_update(args: &[String]) -> Result<Value> {
         state.insert("current".into(), json!(current));
         state.insert("latest".into(), json!(latest));
         state.insert("available".into(), json!(available));
-        state.insert("name".into(), release.get("name").cloned().unwrap_or(Value::Null));
+        state.insert(
+            "name".into(),
+            release.get("name").cloned().unwrap_or(Value::Null),
+        );
         state.insert("notes".into(), json!(notes));
-        state.insert("htmlUrl".into(), release.get("html_url").cloned().unwrap_or(Value::Null));
-        state.insert("publishedAt".into(), release.get("published_at").cloned().unwrap_or(Value::Null));
+        state.insert(
+            "htmlUrl".into(),
+            release.get("html_url").cloned().unwrap_or(Value::Null),
+        );
+        state.insert(
+            "publishedAt".into(),
+            release.get("published_at").cloned().unwrap_or(Value::Null),
+        );
         state.insert("tag".into(), json!(tag_for_url));
         state.insert("assetName".into(), json!(run_name));
         state.insert("assetUrl".into(), json!(asset_url));
         state.insert("assetSize".into(), json!(asset_size.unwrap_or(0)));
-        state.insert("sha256".into(), sha256.map(Value::String).unwrap_or(Value::Null));
+        state.insert(
+            "sha256".into(),
+            sha256.map(Value::String).unwrap_or(Value::Null),
+        );
         state.insert("error".into(), Value::Null);
         state.insert("status".into(), json!("idle"));
         state.insert("message".into(), json!(""));
@@ -432,7 +483,9 @@ pub fn cmd_check_update(args: &[String]) -> Result<Value> {
         }
         Err(err) => {
             if auto {
-                Ok(json!({"ok": true, "skipped": "error", "silent": true, "error": format!("{err:#}")}))
+                Ok(
+                    json!({"ok": true, "skipped": "error", "silent": true, "error": format!("{err:#}")}),
+                )
             } else {
                 Ok(json!({
                     "ok": false,
@@ -453,7 +506,10 @@ fn effective_state(state: &Map<String, Value>) -> Value {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    let available = state.get("available").and_then(Value::as_bool).unwrap_or(false)
+    let available = state
+        .get("available")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
         && is_newer(&latest, &current);
     let mut map = state.clone();
     map.insert("ok".into(), json!(true));
@@ -480,8 +536,11 @@ pub fn status_flags() -> (bool, Value) {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    let available =
-        state.get("available").and_then(Value::as_bool).unwrap_or(false) && is_newer(&latest, &current);
+    let available = state
+        .get("available")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        && is_newer(&latest, &current);
     let latest_value = if latest.is_empty() {
         Value::Null
     } else {
@@ -510,7 +569,7 @@ pub fn cmd_update(args: &[String]) -> Result<Value> {
     if !valid_version(&latest) || !is_newer(&latest, &current) {
         return Ok(json!({"ok": false, "error": "обновление не требуется"}));
     }
-    let run_name = run_name_for(&latest);
+    let run_name = asset_name_for(&latest);
     let asset_name = state
         .get("assetName")
         .and_then(Value::as_str)
@@ -532,10 +591,34 @@ pub fn cmd_update(args: &[String]) -> Result<Value> {
         return Ok(json!({"ok": false, "error": "в релизе не найдена контрольная сумма SHA-256"}));
     }
     let mut state = state;
-    set_worker_status(&mut state, "starting", &format!("Запуск обновления до {latest}…"))?;
+    set_worker_status(
+        &mut state,
+        "starting",
+        &format!("Запуск обновления до {latest}…"),
+    )?;
+    // На Windows установщик заменяет exe в каталоге программы, поэтому worker
+    // запускается из копии в кэше обновлений — иначе Setup не сможет
+    // перезаписать работающий yandex-rclone-control.exe.
+    #[cfg(windows)]
+    let exe = {
+        let src = platform::app_path("yandex-rclone-control");
+        let cache = paths::update_cache_dir();
+        let _ = fs::create_dir_all(&cache);
+        let dst = cache.join(format!("update-worker-{latest}.exe"));
+        let _ = fs::remove_file(&dst);
+        match fs::copy(&src, &dst) {
+            Ok(_) => dst,
+            Err(_) => src,
+        }
+    };
+    #[cfg(not(windows))]
     let exe = platform::app_path("yandex-rclone-control");
     if !platform::spawn_detached(&exe, &["update-worker", &latest]) {
-        let _ = set_worker_status(&mut state, "error", "не удалось запустить процесс обновления");
+        let _ = set_worker_status(
+            &mut state,
+            "error",
+            "не удалось запустить процесс обновления",
+        );
         return Ok(json!({"ok": false, "error": "не удалось запустить процесс обновления"}));
     }
     Ok(json!({"ok": true, "started": true, "version": latest}))
@@ -580,7 +663,7 @@ fn run_worker(state: &mut Map<String, Value>, version: &str) -> Result<String> {
     if latest != version {
         bail!("версия в состоянии ({latest}) не совпадает с запрошенной ({version})");
     }
-    let run_name = run_name_for(version);
+    let run_name = asset_name_for(version);
     let asset_name = state
         .get("assetName")
         .and_then(Value::as_str)
@@ -614,24 +697,24 @@ fn run_worker(state: &mut Map<String, Value>, version: &str) -> Result<String> {
 
     set_worker_status(state, "downloading", &format!("Скачивание {run_name}…"))?;
     let timeout = "1800";
-    let output = Command::new("curl")
-        .args([
-            "-fL",
-            "-sS",
-            "--retry",
-            "3",
-            "--retry-delay",
-            "2",
-            "--connect-timeout",
-            "15",
-            "--max-time",
-            timeout,
-            "-o",
-            &part.to_string_lossy(),
-            &asset_url,
-        ])
-        .output()
-        .context("не удалось запустить curl")?;
+    let mut command = Command::new("curl");
+    command.args([
+        "-fL",
+        "-sS",
+        "--retry",
+        "3",
+        "--retry-delay",
+        "2",
+        "--connect-timeout",
+        "15",
+        "--max-time",
+        timeout,
+        "-o",
+        &part.to_string_lossy(),
+        &asset_url,
+    ]);
+    hidden(&mut command);
+    let output = command.output().context("не удалось запустить curl")?;
     if !output.status.success() {
         let _ = fs::remove_file(&part);
         bail!("не удалось скачать обновление: {}", output_tail(&output));
@@ -643,45 +726,57 @@ fn run_worker(state: &mut Map<String, Value>, version: &str) -> Result<String> {
         let _ = fs::remove_file(&part);
         bail!("контрольная сумма не совпадает (ожидалось {expected_sha}, получено {actual_sha})");
     }
-    let part_str = part.to_string_lossy().to_string();
-    let version_output = run_with_timeout("sh", &[part_str.as_str(), "--version"], 60)
-        .context("не удалось проверить версию установщика")?;
-    let reported = String::from_utf8_lossy(&version_output.stdout)
-        .trim()
-        .to_string();
-    if !version_output.status.success() || reported != version {
-        let _ = fs::remove_file(&part);
-        bail!(
-            "установщик сообщил версию «{reported}» вместо {version}: {}",
-            output_tail(&version_output)
-        );
-    }
-    let _ = fs::remove_file(&target);
-    fs::rename(&part, &target).context("не удалось сохранить установщик")?;
-    let target_str = target.to_string_lossy().to_string();
 
-    set_worker_status(state, "installing", &format!("Установка {version}…"))?;
-    let output = run_with_timeout(
-        "sh",
-        &[target_str.as_str(), "--cli", "--stage", "update", "--json"],
-        300,
-    )
-    .context("не удалось запустить установщик")?;
-    if !output.status.success() {
-        bail!("установщик завершился с ошибкой: {}", output_tail(&output));
+    #[cfg(windows)]
+    {
+        let _ = fs::remove_file(&target);
+        fs::rename(&part, &target).context("не удалось сохранить установщик")?;
+        install_windows_setup(state, &target, version)?;
     }
-    let installed = current_version();
-    if installed != version {
-        bail!(
-            "после установки версия {installed}, ожидалась {version}: {}",
-            output_tail(&output)
-        );
+    #[cfg(not(windows))]
+    {
+        let part_str = part.to_string_lossy().to_string();
+        let version_output = run_with_timeout("sh", &[part_str.as_str(), "--version"], 60)
+            .context("не удалось проверить версию установщика")?;
+        let reported = String::from_utf8_lossy(&version_output.stdout)
+            .trim()
+            .to_string();
+        if !version_output.status.success() || reported != version {
+            let _ = fs::remove_file(&part);
+            bail!(
+                "установщик сообщил версию «{reported}» вместо {version}: {}",
+                output_tail(&version_output)
+            );
+        }
+        let _ = fs::remove_file(&target);
+        fs::rename(&part, &target).context("не удалось сохранить установщик")?;
+        let target_str = target.to_string_lossy().to_string();
+
+        set_worker_status(state, "installing", &format!("Установка {version}…"))?;
+        let output = run_with_timeout(
+            "sh",
+            &[target_str.as_str(), "--cli", "--stage", "update", "--json"],
+            300,
+        )
+        .context("не удалось запустить установщик")?;
+        if !output.status.success() {
+            bail!("установщик завершился с ошибкой: {}", output_tail(&output));
+        }
+        let installed = current_version();
+        if installed != version {
+            bail!(
+                "после установки версия {installed}, ожидалась {version}: {}",
+                output_tail(&output)
+            );
+        }
     }
     let active = platform::service_control(&["is-active", "yandex-rclone-sync.service"])
         .map(|result| result.active())
         .unwrap_or(false);
     let message = if active {
-        format!("Обновлено до {version}. Перезапустите панель или виджет, чтобы применить интерфейс.")
+        format!(
+            "Обновлено до {version}. Перезапустите панель или виджет, чтобы применить интерфейс."
+        )
     } else {
         format!("Обновлено до {version}, но служба синхронизации не активна — проверьте журнал.")
     };
@@ -691,6 +786,96 @@ fn run_worker(state: &mut Map<String, Value>, version: &str) -> Result<String> {
     state.insert("error".into(), Value::Null);
     set_worker_status(state, "done", &message)?;
     Ok(target.to_string_lossy().to_string())
+}
+
+/// Тихая установка обновления Windows через Inno Setup.
+///
+/// Установщик per-user, останавливает старые процессы в `PrepareToInstall` и
+/// не трогает `config.json`/`state`. После установки обновляем `installed.json`,
+/// `version` и запускаем новые sync и трей из каталога программы.
+#[cfg(windows)]
+fn install_windows_setup(
+    state: &mut Map<String, Value>,
+    setup: &Path,
+    version: &str,
+) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+
+    set_worker_status(state, "installing", &format!("Установка {version}…"))?;
+    let mut command = Command::new(setup);
+    command.args(["/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]);
+    hidden(&mut command);
+    let output = command
+        .output()
+        .context("не удалось запустить установщик Windows")?;
+    if !output.status.success() {
+        bail!(
+            "установщик Windows завершился с ошибкой {}: {}",
+            output.status,
+            output_tail(&output)
+        );
+    }
+
+    let install_dir = paths::install_dir();
+    // Обновляем метаданные установки — при тихой установке движок не вызывается.
+    let installed_path = paths::installed_path();
+    let mut installed: Map<String, Value> = fs::read_to_string(&installed_path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    installed.insert("version".into(), json!(version));
+    installed.insert("installedAt".into(), json!(now_iso()));
+    installed.insert(
+        "prefix".into(),
+        json!(install_dir.to_string_lossy().to_string()),
+    );
+    installed
+        .entry("app".to_string())
+        .or_insert_with(|| json!("yandex-rclone"));
+    if let Some(parent) = installed_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut text = serde_json::to_string_pretty(&Value::Object(installed))?;
+    text.push('\n');
+    let tmp = installed_path.with_extension("json.tmp");
+    fs::write(&tmp, text)?;
+    yandex_rclone_core::replace_file(&tmp, &installed_path)?;
+    let version_file = paths::share_dir().join("version");
+    let _ = fs::write(&version_file, format!("{version}\n"));
+
+    // Перезапускаем установленные компоненты новой версии.
+    let sync = install_dir.join("yandex-rclone-sync.exe");
+    if sync.exists() {
+        let mut command = Command::new(&sync);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+        if let Ok(child) = command.spawn() {
+            let _ = fs::create_dir_all(paths::state_dir());
+            let _ = fs::write(
+                paths::state_dir().join("yandex-rclone-sync.pid"),
+                child.id().to_string(),
+            );
+        }
+    }
+    let tray = install_dir.join("yandex-rclone-tray.exe");
+    if tray.exists() {
+        let _ = platform::spawn_detached(&tray, &[]);
+    }
+    // Дадим sync записать status.json, чтобы проверка версии/службы была честной.
+    std::thread::sleep(std::time::Duration::from_millis(700));
+
+    let installed_version = current_version();
+    if installed_version != version {
+        bail!("после установки версия {installed_version}, ожидалась {version}");
+    }
+    Ok(())
 }
 
 /// Проверка, что helper-функция доступна тестам модуля.
@@ -731,5 +916,13 @@ mod tests {
             url,
             "https://github.com/wellpopoff/yandex-rclone/releases/download/v2.0.14/yandex-rclone-install-rust-2.0.14.run"
         );
+        if cfg!(windows) {
+            assert_eq!(asset_name_for("2.1.1"), "YandexDiskRclone-Setup-2.1.1.exe");
+        } else {
+            assert_eq!(
+                asset_name_for("2.1.1"),
+                "yandex-rclone-install-rust-2.1.1.run"
+            );
+        }
     }
 }

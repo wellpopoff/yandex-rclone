@@ -4,16 +4,22 @@
 //! по протоколу `--stage ... --json`. Настройки читаются/пишутся через
 //! `yandex-rclone-control` (get-config / set-config).
 
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 mod oauth;
+mod panel;
 mod settings;
+mod theme;
 mod tree;
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use serde_json::{json, Value};
@@ -24,7 +30,7 @@ use yandex_rclone_core::platform;
 
 use oauth::{OAuthEvent, OAuthJob};
 use settings::{SettingsForm, SettingsTab};
-use tree::{build_tree, selected_paths, show_flat, show_tree};
+use tree::{build_tree, selected_paths, show_flat};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -90,9 +96,11 @@ struct App {
     folder_tree: tree::Node,
     selected: BTreeSet<String>,
     expanded: BTreeSet<String>,
+    loaded_parents: BTreeSet<String>,
     folder_filter: String,
     folders_loaded: bool,
     folders_loading: bool,
+    folders_loading_parent: Option<String>,
 
     form: SettingsForm,
     form_loaded: bool,
@@ -111,8 +119,13 @@ struct App {
 fn main() -> eframe::Result {
     // Inno Setup запускает мастер как
     //   YandexDiskConfigurator.exe --payload {app} --prefix {app}
+    // или панель из трея:
+    //   YandexDiskConfigurator.exe --panel [--tab folders|conflicts|...]
     // Раньше аргументы игнорировались и payload определялся неверно.
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--panel") {
+        return panel::run();
+    }
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -136,7 +149,9 @@ fn main() -> eframe::Result {
     }
 
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([900.0, 820.0]),
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([960.0, 840.0])
+            .with_min_inner_size([820.0, 680.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -177,6 +192,8 @@ fn page_title(page: Page) -> &'static str {
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         setup_fonts(&cc.egui_ctx);
+        let dark = theme::is_dark(theme::load_mode());
+        theme::apply(&cc.egui_ctx, dark);
 
         let prefix = std::env::var("YANDEX_RCLONE_PREFIX")
             .ok()
@@ -262,8 +279,16 @@ impl App {
                     .collect();
             }
         }
-        let folder_tree = build_tree(&folders_list);
         let folders_loaded = !folders_list.is_empty();
+        // Уже выбранные в конфиге папки должны быть видны в дереве даже
+        // до загрузки их веток (например, при ленивой загрузке).
+        for folder in &cfg.folders {
+            let folder = folder.trim_matches('/').to_string();
+            if !folder.is_empty() && !folders_list.iter().any(|known| known == &folder) {
+                folders_list.push(folder);
+            }
+        }
+        let folder_tree = build_tree(&folders_list);
 
         let mut app = Self {
             installer: installer_path(),
@@ -288,9 +313,11 @@ impl App {
             folder_tree,
             selected: cfg.folders.iter().cloned().collect(),
             expanded: BTreeSet::new(),
+            loaded_parents: BTreeSet::new(),
             folder_filter: String::new(),
             folders_loaded,
             folders_loading: false,
+            folders_loading_parent: None,
             form,
             form_loaded: false,
             pending_autostart: None,
@@ -335,14 +362,19 @@ impl App {
         ]
     }
 
-    fn folders_args(&self) -> Vec<String> {
-        vec![
+    fn folders_args(&self, parent: Option<&str>) -> Vec<String> {
+        let mut args: Vec<String> = vec![
             "--stage".into(),
             "folders".into(),
             "--json".into(),
             "--payload".into(),
             self.payload.clone(),
-        ]
+        ];
+        if let Some(parent) = parent.map(str::trim).filter(|value| !value.is_empty()) {
+            args.push("--parent".into());
+            args.push(parent.to_string());
+        }
+        args
     }
 
     fn install_args(&self, folders: &[String]) -> Vec<String> {
@@ -453,6 +485,12 @@ impl App {
             self.log.clear();
         }
 
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
         let child = command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -467,35 +505,55 @@ impl App {
             }
         };
 
-        std::thread::spawn(move || {
-            let stderr_thread = child.stderr.take().map(|stderr| {
-                let tx_err = tx.clone();
-                let ctx_err = ctx.clone();
-                std::thread::spawn(move || {
-                    let reader = BufReader::new(stderr);
-                    for line in reader.lines().map_while(Result::ok) {
-                        if !line.trim().is_empty() {
-                            let _ = tx_err.send(JobEvent::Line(format!("! {line}")));
-                            ctx_err.request_repaint();
-                        }
-                    }
-                })
-            });
-
-            if let Some(stdout) = child.stdout.take() {
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let stdout_done = Arc::new(AtomicBool::new(stdout.is_none()));
+        let stderr_done = Arc::new(AtomicBool::new(stderr.is_none()));
+        if let Some(stdout) = stdout {
+            let tx_out = tx.clone();
+            let ctx_out = ctx.clone();
+            let done = stdout_done.clone();
+            std::thread::spawn(move || {
                 let reader = BufReader::new(stdout);
                 for line in reader.lines().map_while(Result::ok) {
-                    let _ = tx.send(JobEvent::Line(line));
-                    ctx.request_repaint();
+                    let _ = tx_out.send(JobEvent::Line(line));
+                    ctx_out.request_repaint();
                 }
-            }
+                done.store(true, Ordering::Relaxed);
+                ctx_out.request_repaint();
+            });
+        }
+        if let Some(stderr) = stderr {
+            let tx_err = tx.clone();
+            let ctx_err = ctx.clone();
+            let done = stderr_done.clone();
+            std::thread::spawn(move || {
+                let reader = BufReader::new(stderr);
+                for line in reader.lines().map_while(Result::ok) {
+                    if !line.trim().is_empty() {
+                        let _ = tx_err.send(JobEvent::Line(format!("! {line}")));
+                        ctx_err.request_repaint();
+                    }
+                }
+                done.store(true, Ordering::Relaxed);
+                ctx_err.request_repaint();
+            });
+        }
 
+        std::thread::spawn(move || {
             let code = child
                 .wait()
                 .map(|status| status.code().unwrap_or(-1))
                 .unwrap_or(-1);
-            if let Some(handle) = stderr_thread {
-                let _ = handle.join();
+            // Дочерние процессы могут унаследовать stdout/stderr (Windows
+            // не закрывает pipe, пока жив потомок — например, запущенный
+            // установщиком sync/трей). Ждём EOF не дольше 700 мс, иначе
+            // страница «Выполняется…» зависала бы после завершения процесса.
+            let deadline = Instant::now() + Duration::from_millis(700);
+            while Instant::now() < deadline
+                && !(stdout_done.load(Ordering::Relaxed) && stderr_done.load(Ordering::Relaxed))
+            {
+                std::thread::sleep(Duration::from_millis(10));
             }
             let _ = tx.send(JobEvent::Done(code));
             ctx.request_repaint();
@@ -510,12 +568,33 @@ impl App {
     }
 
     fn start_folders(&mut self, ctx: egui::Context) {
+        self.start_folders_for(None, ctx);
+    }
+
+    fn start_folders_for(&mut self, parent: Option<String>, ctx: egui::Context) {
         if self.folders_loading || self.busy {
             return;
         }
         self.folders_loading = true;
-        let args = self.folders_args();
+        self.folders_loading_parent = parent.clone();
+        let args = self.folders_args(parent.as_deref());
         self.start_installer_job(JobKind::Folders, args, ctx);
+    }
+
+    fn save_folder_cache(&self) {
+        let path = state_file(&self.prefix, "cloud-folders.json");
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut list = self.folders_list.clone();
+        list.sort();
+        list.dedup();
+        if let Ok(text) = serde_json::to_string_pretty(&list) {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, text).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
     }
 
     fn start_oauth(&mut self) {
@@ -662,13 +741,33 @@ impl App {
                         )),
                         "folders" => {
                             if let Some(items) = value.get("items").and_then(Value::as_array) {
-                                self.folders_list = items
+                                let parent = value
+                                    .get("parent")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .trim_matches('/')
+                                    .to_string();
+                                let incoming: Vec<String> = items
                                     .iter()
-                                    .filter_map(|item| item.as_str().map(ToString::to_string))
+                                    .filter_map(|item| item.as_str())
+                                    .map(|item| item.trim_matches('/').to_string())
+                                    .filter(|item| !item.is_empty())
                                     .collect();
+                                for path in incoming {
+                                    if !self.folders_list.iter().any(|known| known == &path) {
+                                        self.folders_list.push(path);
+                                    }
+                                }
+                                if !parent.is_empty() {
+                                    self.loaded_parents.insert(parent.clone());
+                                    self.expanded.insert(parent);
+                                }
                                 self.folder_tree = build_tree(&self.folders_list);
                                 self.folders_loaded = true;
                                 self.folders_loading = false;
+                                self.folders_loading_parent = None;
+                                self.error = None;
+                                self.save_folder_cache();
                                 self.log
                                     .push(format!("папок в облаке: {}", self.folders_list.len()));
                             }
@@ -731,9 +830,19 @@ impl App {
             }
             Some(JobKind::Folders) => {
                 self.folders_loading = false;
+                self.folders_loading_parent = None;
                 if code != 0 {
-                    self.folders_loaded = false;
-                    self.error = Some(format!("не удалось получить список папок (код {code})"));
+                    let detail = self
+                        .log
+                        .iter()
+                        .rev()
+                        .find(|line| line.starts_with('✗'))
+                        .cloned()
+                        .unwrap_or_else(|| format!("код {code}"));
+                    self.error = Some(format!("Не удалось получить список папок: {detail}"));
+                    if !self.folders_loaded {
+                        self.folders_loaded = false;
+                    }
                 }
             }
             Some(JobKind::ConfigLoad) => {
@@ -1266,13 +1375,16 @@ impl App {
 
     fn page_folders(&mut self, ui: &mut egui::Ui) {
         ui.label(
-            "Отметьте папки облака, которые нужно синхронизировать. Вложенные папки тоже доступны.",
+            "Отметьте папки облака, которые нужно синхронизировать. Вложенные папки загружаются по мере раскрытия.",
         );
-        ui.label("«Обновить из облака» делает полный листинг и может занять несколько минут.");
+        ui.label("Нажмите «+» у папки, чтобы загрузить её подпапки (без долгого полного обхода).");
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             if ui
-                .add_enabled(!self.busy, egui::Button::new("Обновить из облака"))
+                .add_enabled(
+                    !self.busy && !self.folders_loading,
+                    egui::Button::new("Обновить из облака"),
+                )
                 .clicked()
             {
                 self.start_folders(ui.ctx().clone());
@@ -1296,7 +1408,11 @@ impl App {
         if self.folders_loading {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Загружаю список папок…");
+                if let Some(parent) = &self.folders_loading_parent {
+                    ui.label(format!("Загружаю подпапки «{parent}»…"));
+                } else {
+                    ui.label("Загружаю список папок…");
+                }
             });
         }
 
@@ -1313,17 +1429,22 @@ impl App {
                 }
             });
             let filter = self.folder_filter.trim().to_lowercase();
+            let ctx = ui.ctx().clone();
+            let mut expand_request: Option<String> = None;
             egui::ScrollArea::vertical()
                 .id_salt("folder-tree")
-                .max_height(360.0)
+                .auto_shrink([false, false])
+                .max_height(460.0)
                 .show(ui, |ui| {
                     if filter.is_empty() {
-                        show_tree(
+                        expand_request = tree::show_tree_lazy(
                             ui,
                             &self.folder_tree,
                             0,
                             &mut self.selected,
                             &mut self.expanded,
+                            &self.loaded_parents,
+                            self.folders_loading_parent.as_deref(),
                         );
                     } else {
                         let matches: Vec<String> = self
@@ -1335,6 +1456,9 @@ impl App {
                         show_flat(ui, &matches, &mut self.selected, 500);
                     }
                 });
+            if let Some(parent) = expand_request {
+                self.start_folders_for(Some(parent), ctx);
+            }
         } else {
             ui.add_space(6.0);
             ui.label("Список ещё не загружен. Можно ввести папки вручную через запятую:");
@@ -1351,34 +1475,41 @@ impl App {
     }
 
     fn page_options(&mut self, ui: &mut egui::Ui) {
-        ui.label(
-            "Проверьте параметры синхронизации. Большинство значений можно оставить по умолчанию.",
-        );
-        ui.add_space(6.0);
         self.form.local_root = self.local_root.clone();
         self.form.ui(ui);
         self.local_root = self.form.local_root.clone();
 
         if self.mode == Mode::Configure {
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
+            ui.add_space(12.0);
+            let busy = self.busy;
+            ui.horizontal_wrapped(|ui| {
                 if ui
-                    .add_enabled(
-                        !self.busy,
-                        egui::Button::new("Пересинхронизировать все папки"),
-                    )
+                    .add_enabled_ui(!busy, |ui| {
+                        theme::button(
+                            ui,
+                            "Пересинхронизировать все папки",
+                            theme::ButtonKind::Secondary,
+                        )
+                    })
+                    .inner
                     .clicked()
                 {
                     self.start_action(ui.ctx().clone(), "resync");
                 }
                 if ui
-                    .add_enabled(!self.busy, egui::Button::new("Перезапустить службу"))
+                    .add_enabled_ui(!busy, |ui| {
+                        theme::button(ui, "Перезапустить службу", theme::ButtonKind::Secondary)
+                    })
+                    .inner
                     .clicked()
                 {
                     self.start_action(ui.ctx().clone(), "restart");
                 }
                 if ui
-                    .add_enabled(!self.busy, egui::Button::new("Открыть журнал"))
+                    .add_enabled_ui(!busy, |ui| {
+                        theme::button(ui, "Открыть журнал", theme::ButtonKind::Secondary)
+                    })
+                    .inner
                     .clicked()
                 {
                     self.start_action(ui.ctx().clone(), "open-log");
@@ -1591,6 +1722,11 @@ impl App {
         if self.mode != Mode::Configure && self.error.is_none() {
             if cfg!(target_os = "macos") {
                 ui.label("Служба синхронизации запущена через LaunchAgent. Трей в Rust-версии пока не реализован.");
+            } else if cfg!(windows) {
+                ui.label(
+                    "Служба синхронизации запущена. Значок появится в системном трее; \
+                     панель управления открывается из меню значка или ярлыка «Яндекс.Диск — панель».",
+                );
             } else {
                 ui.label("Служба синхронизации запущена. Значок появится в системном лотке и на панели KDE.");
             }
@@ -1811,7 +1947,7 @@ fn installed_file(prefix: &str) -> std::path::PathBuf {
     }
 }
 
-fn setup_fonts(ctx: &egui::Context) {
+pub(crate) fn setup_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     for path in [
         "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
@@ -1822,6 +1958,9 @@ fn setup_fonts(ctx: &egui::Context) {
         "/usr/share/fonts/TTF/DejaVuSans.ttf",
         "/usr/share/fonts/noto-sans/NotoSans-Regular.ttf",
         "/usr/share/fonts/google-noto/NotoSans-Regular.ttf",
+        r"C:\Windows\Fonts\SegUIVar.ttf",
+        r"C:\Windows\Fonts\segoeui.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
     ] {
         if let Ok(data) = std::fs::read(path) {
             fonts.font_data.insert(

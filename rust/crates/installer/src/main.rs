@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
 
+use yandex_rclone_core::config::Config;
 use yandex_rclone_core::now_iso;
 use yandex_rclone_core::paths;
 use yandex_rclone_core::platform;
@@ -31,6 +32,7 @@ struct Args {
     interval: String,
     folders: String,
     folders_file: String,
+    parent: String,
     conflict: String,
     conflict_loser: String,
     autostart: String,
@@ -86,6 +88,7 @@ fn parse_args() -> Result<Args> {
             "--interval" => args.interval = value(),
             "--folders" => args.folders = value(),
             "--folders-file" => args.folders_file = value(),
+            "--parent" => args.parent = value(),
             "--conflict" => args.conflict = value(),
             "--conflict-loser" => args.conflict_loser = value(),
             "--autostart" => args.autostart = value(),
@@ -138,7 +141,7 @@ fn run(args: &Args) -> Result<()> {
         PathBuf::from(&args.payload)
     };
     let version = fs::read_to_string(workdir.join("VERSION"))
-        .unwrap_or_else(|_| "2.0.1".into())
+        .unwrap_or_else(|_| "2.1.3".into())
         .trim()
         .to_string();
     if args.version {
@@ -306,7 +309,14 @@ fn command_with_timeout(program: &str, secs: u64) -> Command {
         }
     }
     let _ = secs;
-    Command::new(program)
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
 }
 
 fn command_output(program: &str, args: &[&str]) -> Option<Output> {
@@ -657,33 +667,26 @@ fn stage_folders(args: &Args) -> Result<()> {
     } else {
         PathBuf::from(&args.payload)
     };
-    step(args, "Поиск папок в облаке (может занять несколько минут)");
+    let cfg = Config::load(&paths::config_path());
+    let parent = args.parent.trim().trim_matches('/').to_string();
+    let step_text = if parent.is_empty() {
+        "Загрузка списка папок из облака".to_string()
+    } else {
+        format!("Загрузка подпапок: {parent}")
+    };
+    step(args, &step_text);
     let rclone = rclone_path(&workdir);
-    // Раньше обход мог висеть бесконечно: у Command::output нет таймаута.
-    let mut command = command_with_timeout(&rclone, 900);
-    command.args([
-        "lsf",
-        &format!("{REMOTE}:"),
-        "--dirs-only",
-        "--recursive",
-        "--max-depth",
-        "6",
-    ]);
-    for pattern in [
-        "**/node_modules/**",
-        "**/.venv*/**",
-        "**/venv/**",
-        "**/__pycache__/**",
-        "**/dist/**",
-        "**/build/**",
-        "**/target/**",
-        "**/.git/**",
-    ] {
+    // Ленивая загрузка: только непосредственные подпапки (без рекурсии),
+    // чтобы шаг выбора папок открывался за секунды даже на большом облаке.
+    let mut command = command_with_timeout(&rclone, 90);
+    let target = cfg.remote_path(&parent);
+    command.args(["lsf", &target, "--dirs-only", "--max-depth", "1"]);
+    for pattern in &cfg.excludes {
         command.arg("--exclude").arg(pattern);
     }
     let output = command.output().context("не удалось запустить rclone")?;
     if output.status.code() == Some(124) {
-        return Err(anyhow!("обход облака превысил 15 минут"));
+        return Err(anyhow!("обход облака превысил 90 секунд"));
     }
     if !output.status.success() {
         return Err(anyhow!("{}", last_line(&output)));
@@ -691,10 +694,20 @@ fn stage_folders(args: &Args) -> Result<()> {
     let items: Vec<String> = String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter(|line| !line.trim().is_empty())
-        .map(|line| line.trim_end_matches('/').to_string())
+        .map(|line| {
+            let name = line.trim_end_matches('/');
+            if parent.is_empty() {
+                name.to_string()
+            } else {
+                format!("{parent}/{name}")
+            }
+        })
         .collect();
     if args.json {
-        emit("folders", json!({"items": items}));
+        emit(
+            "folders",
+            json!({"items": items, "parent": parent, "lazy": true}),
+        );
     } else {
         for item in &items {
             println!("{item}");
@@ -894,14 +907,28 @@ fn stage_install(
         "yandex-rclone-setup-oauth",
         "yandex-rclone-setup-webdav",
         "yandex-rclone-tray",
-        // Конфигуратор: его запускает трей и пункт «Настройки» (control settings).
+        // Конфигуратор/панель: его запускает трей и пункт «Настройки» (control settings).
         "yandex-rclone-installer-gui",
     ];
     for name in scripts {
-        let file = bin_name(name);
-        let source = [workdir.join("bin").join(&file), workdir.join(&file)]
-            .into_iter()
-            .find(|path| path.exists());
+        let is_gui = name == "yandex-rclone-installer-gui";
+        let file = if cfg!(windows) && is_gui {
+            // В Windows-пакете конфигуратор называется YandexDiskConfigurator.exe.
+            "YandexDiskConfigurator.exe".to_string()
+        } else {
+            bin_name(name)
+        };
+        let candidates: Vec<PathBuf> = if cfg!(windows) && is_gui {
+            vec![
+                workdir.join("bin").join("YandexDiskConfigurator.exe"),
+                workdir.join("YandexDiskConfigurator.exe"),
+                workdir.join("bin").join("yandex-rclone-installer-gui.exe"),
+                workdir.join("yandex-rclone-installer-gui.exe"),
+            ]
+        } else {
+            vec![workdir.join("bin").join(&file), workdir.join(&file)]
+        };
+        let source = candidates.into_iter().find(|path| path.exists());
         let Some(source) = source else {
             log_line(args, &format!("! в payload нет {file}"));
             continue;
@@ -912,7 +939,7 @@ fn stage_install(
         }
         // Конфигуратор крупный (15 МБ) и восстанавливается из payload —
         // в резервные копии его не кладём, иначе 3 бэкапа = ~78 МБ.
-        if target.exists() && name != "yandex-rclone-installer-gui" {
+        if target.exists() && !is_gui {
             let _ = fs::copy(&target, backup.join(&file));
         }
         copy_file(&source, &target)?;
@@ -1369,13 +1396,19 @@ fn enable_services(args: &Args, prefix: &str) -> Result<()> {
     if cfg!(windows) {
         let p = Paths::new(prefix);
         let sync = p.bin.join("yandex-rclone-sync.exe");
+        let tray = p.bin.join("yandex-rclone-tray.exe");
         if args.autostart != "off" {
             match platform::autostart(&sync, true) {
                 Ok(()) => log_line(args, "автозапуск включён (реестр Run)"),
                 Err(err) => log_line(args, &format!("! автозапуск: {err}")),
             }
+            match platform::tray_autostart(&tray, true) {
+                Ok(()) => log_line(args, "автозапуск индикатора включён (реестр Run)"),
+                Err(err) => log_line(args, &format!("! автозапуск индикатора: {err}")),
+            }
         } else {
             let _ = platform::autostart(&sync, false);
+            let _ = platform::tray_autostart(&tray, false);
             log_line(args, "автозапуск отключён");
         }
 
@@ -1392,7 +1425,6 @@ fn enable_services(args: &Args, prefix: &str) -> Result<()> {
         if sync.exists() {
             let _ = platform::spawn_detached(&sync, &[]);
         }
-        let tray = p.bin.join("yandex-rclone-tray.exe");
         if tray.exists() {
             let _ = platform::spawn_detached(&tray, &[]);
         }
@@ -1538,6 +1570,7 @@ fn stage_uninstall(args: &Args, prefix: &str) -> Result<()> {
         if !args.skip_service {
             kill_running_processes();
             let _ = platform::autostart(&p.bin.join("yandex-rclone-sync.exe"), false);
+            let _ = platform::tray_autostart(&p.bin.join("yandex-rclone-tray.exe"), false);
             let menu = p.bin.join("yandex-rclone-menu.exe");
             let _ = platform::context_menu(&menu, false);
             remove_desktop_shortcut();
@@ -1838,8 +1871,7 @@ fn copy_file(source: &Path, target: &Path) -> Result<()> {
         }
         if let Err(err) = fs::rename(&tmp, target) {
             let _ = fs::remove_file(&tmp);
-            return Err(err)
-                .with_context(|| format!("не удалось заменить {}", target.display()));
+            return Err(err).with_context(|| format!("не удалось заменить {}", target.display()));
         }
         Ok(())
     }
@@ -1886,7 +1918,6 @@ fn kill_running_processes() {
     std::thread::sleep(Duration::from_millis(400));
 }
 
-#[cfg(unix)]
 /// Оставляет последние `keep` каталогов резервных копий установки,
 /// остальные удаляет: иначе каждая переустановка добавляет 11–26 МБ.
 fn prune_backups(backup_root: &Path, keep: usize) {
@@ -1952,6 +1983,7 @@ fn prune_config_backups(config_dir: &Path, keep: usize) {
     }
 }
 
+#[cfg(unix)]
 fn set_mode(path: &Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
     if let Ok(meta) = fs::metadata(path) {

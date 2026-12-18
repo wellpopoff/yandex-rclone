@@ -116,23 +116,32 @@ fn tri_checkbox(ui: &mut egui::Ui, state: Tri, enabled: bool) -> egui::Response 
     response
 }
 
-pub fn show_tree(
+/// Дерево с ленивой загрузкой: «+» у папки без известных детей запрашивает
+/// загрузку её непосредственных подпапок (возвращает путь для запроса).
+pub fn show_tree_lazy(
     ui: &mut egui::Ui,
     node: &Node,
     depth: usize,
     selected: &mut BTreeSet<String>,
     expanded: &mut BTreeSet<String>,
-) {
+    loaded: &BTreeSet<String>,
+    loading: Option<&str>,
+) -> Option<String> {
+    let mut request = None;
     for child in node.children.values() {
         let has_children = !child.children.is_empty();
         let is_expanded = expanded.contains(&child.path);
+        let is_loading = loading == Some(child.path.as_str());
+        let can_expand = has_children || !loaded.contains(&child.path);
         let state = state_for(selected, &child.path);
         let implicit = state == Tri::All && !selected.contains(&child.path);
 
         ui.horizontal(|ui| {
             ui.add_space(depth as f32 * 14.0);
-            if has_children {
-                let arrow = if is_expanded { "▾" } else { "▸" };
+            if is_loading {
+                ui.add(egui::Spinner::new().size(14.0));
+            } else if can_expand {
+                let arrow = if is_expanded { "-" } else { "+" };
                 if ui
                     .add(
                         egui::Button::new(arrow)
@@ -143,8 +152,10 @@ pub fn show_tree(
                 {
                     if is_expanded {
                         expanded.remove(&child.path);
-                    } else {
+                    } else if has_children {
                         expanded.insert(child.path.clone());
+                    } else if !loaded.contains(&child.path) {
+                        request = Some(child.path.clone());
                     }
                 }
             } else {
@@ -158,9 +169,16 @@ pub fn show_tree(
         });
 
         if is_expanded && has_children {
-            show_tree(ui, child, depth + 1, selected, expanded);
+            if let Some(req) =
+                show_tree_lazy(ui, child, depth + 1, selected, expanded, loaded, loading)
+            {
+                if request.is_none() {
+                    request = Some(req);
+                }
+            }
         }
     }
+    request
 }
 
 pub fn show_flat(

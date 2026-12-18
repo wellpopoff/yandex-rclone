@@ -55,10 +55,14 @@ pub fn run_rclone(args: &[String], timeout_secs: u64) -> Result<Output> {
     #[cfg(not(target_os = "linux"))]
     {
         let _ = timeout_secs;
-        Command::new(rclone_path())
-            .args(args)
-            .output()
-            .context("не удалось запустить rclone")
+        let mut command = Command::new(rclone_path());
+        command.args(args);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000);
+        }
+        command.output().context("не удалось запустить rclone")
     }
 }
 

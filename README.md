@@ -16,6 +16,9 @@ KDE, мастер установки, публичные ссылки и пун�
 - дерево папок облака с трёхсостоятельными чекбоксами, ленивой загрузкой и поиском;
 - трей: Linux (SNI/AppIndicator), Windows (`pystray` / Win32 `Shell_NotifyIcon`),
   macOS menu bar; виджет KDE Plasma 6;
+- современное окно-панель и настройки (egui): нежно-зелёная светлая/тёмная тема
+  с автоопределением Windows, боковое меню разделов, карточки, тумблеры, индикатор
+  несохранённых изменений;
 - быстрый статус (`control status --brief`), журнал, пауза/возобновление;
 - защита от массовых удалений (`maxDelete`, `maxDeleteSize`);
 - порог «пропущенных» файлов (`skipAfterFailures`), обход недопустимых имён NTFS;
@@ -56,18 +59,19 @@ sh packaging/yandex-rclone-install-<версия>.run
 
 ### Windows
 
-```bat
-pip install pyqt6 pystray pillow cairosvg pyinstaller
+```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1
 ```
 
-Результат: `installer/dist/YandexDiskRclone-Setup-<версия>.exe`.
-Нужен Inno Setup 6 (`iscc.exe`) для установщика. Подробнее —
-[`docs/WINDOWS-BUILD.md`](docs/WINDOWS-BUILD.md).
+Собирается Rust-версия (трей + окно-панель вместо плазмоида, мастер установки,
+автообновления). Нужен Rust stable и Inno Setup 6 (`iscc.exe`); `rclone.exe`
+скачивается скриптом. Результат:
+`installer/dist/YandexDiskRclone-Setup-<версия>.exe` + `SHA256SUMS`.
+Устаревшая Python-сборка — `scripts\build-windows.ps1 -Python`.
+Подробнее — [`docs/WINDOWS-BUILD.md`](docs/WINDOWS-BUILD.md).
 
-Rust-вариант (`-Rust`) полностью самодостаточен: `rclone.exe` упакован, exe
-собраны со статическим CRT, поэтому VC++ Redistributable на целевой машине
-не нужен — достаточно Windows 10/11.
+Rust-бинари собраны со статическим CRT, поэтому VC++ Redistributable на целевой
+машине не нужен — достаточно Windows 10/11.
 
 ### macOS
 

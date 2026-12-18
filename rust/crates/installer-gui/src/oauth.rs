@@ -28,8 +28,10 @@ impl OAuthJob {
         if let Some(pid) = *self.pid.lock().unwrap() {
             #[cfg(windows)]
             {
+                use std::os::windows::process::CommandExt;
                 let _ = Command::new("taskkill")
                     .args(["/PID", &pid.to_string(), "/F"])
+                    .creation_flags(0x0800_0000)
                     .status();
             }
             #[cfg(not(windows))]
@@ -56,8 +58,14 @@ pub fn start_authorize() -> OAuthJob {
     let thread_pid = pid.clone();
 
     thread::spawn(move || {
-        let mut child = match Command::new(setup::rclone_path())
-            .args(["authorize", "yandex", "--auth-no-open-browser"])
+        let mut command = Command::new(setup::rclone_path());
+        command.args(["authorize", "yandex", "--auth-no-open-browser"]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000);
+        }
+        let mut child = match command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

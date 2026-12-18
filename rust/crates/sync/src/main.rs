@@ -169,7 +169,10 @@ fn run(args: Args) -> Result<()> {
         if let Some(list) = &only {
             log(
                 &paths::log_path(),
-                &format!("WATCH: синхронизация изменившихся папок: {}", list.join(", ")),
+                &format!(
+                    "WATCH: синхронизация изменившихся папок: {}",
+                    list.join(", ")
+                ),
             );
         }
 

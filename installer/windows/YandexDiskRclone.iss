@@ -3,9 +3,12 @@
 ; Устанавливается per-user (без прав администратора): в
 ; %LOCALAPPDATA%\Programs\yandex-rclone. Конфигурация и авторизация
 ; выполняются мастером YandexDiskConfigurator.exe после копирования файлов.
+; Из трея YandexDiskConfigurator.exe --panel открывает панель управления.
 
 #define MyAppName "Яндекс.Диск (rclone)"
-#define MyAppVersion "2.0.14"
+#ifndef MyAppVersion
+#define MyAppVersion "2.1.3"
+#endif
 #define MyAppPublisher "yandex-rclone"
 #define MyAppTrayExe "yandex-rclone-tray.exe"
 #define MyConfigurator "YandexDiskConfigurator.exe"
@@ -43,15 +46,15 @@ Source: "..\dist\yandex-rclone-link.exe"; DestDir: "{app}"
 Source: "..\dist\yandex-rclone-menu.exe"; DestDir: "{app}"
 Source: "..\dist\yandex-rclone-setup-oauth.exe"; DestDir: "{app}"
 Source: "..\dist\yandex-rclone-setup-webdav.exe"; DestDir: "{app}"
+Source: "..\dist\yandex-rclone-installer.exe"; DestDir: "{app}"
 Source: "..\dist\YandexDiskConfigurator.exe"; DestDir: "{app}"
 Source: "..\..\python\installer\VERSION"; DestDir: "{app}"
-Source: "..\windows\icons\*.png"; DestDir: "{app}\icons"
-Source: "..\windows\icons\*.ico"; DestDir: "{app}\icons"
-Source: "..\..\python\installer\share\icons\*.svg"; DestDir: "{app}\share\icons"
-Source: "..\windows\icons\*.png"; DestDir: "{app}\share\icons"
+Source: "icons\*.png"; DestDir: "{app}\icons"
+Source: "icons\*.ico"; DestDir: "{app}\icons"
 
 [Icons]
-Name: "{group}\Яндекс.Диск — настройки"; Filename: "{app}\{#MyConfigurator}"; Parameters: "--payload ""{app}"" --prefix ""{app}"""
+Name: "{group}\Яндекс.Диск — панель"; Filename: "{app}\{#MyConfigurator}"; Parameters: "--panel"
+Name: "{group}\Яндекс.Диск — настройки"; Filename: "{app}\{#MyConfigurator}"; Parameters: "--panel --tab settings"
 Name: "{group}\Яндекс.Диск"; Filename: "{app}\{#MyAppTrayExe}"
 Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\Яндекс.Диск"; Filename: "{app}\{#MyAppTrayExe}"; Tasks: desktopicon
@@ -65,3 +68,39 @@ Filename: "{app}\{#MyConfigurator}"; Parameters: "--payload ""{app}"" --prefix "
 Filename: "{app}\yandex-rclone-control.exe"; Parameters: "stop"; Flags: runhidden; RunOnceId: "StopService"
 Filename: "{app}\yandex-rclone-control.exe"; Parameters: "autostart off"; Flags: runhidden; RunOnceId: "DisableAutostart"
 Filename: "{app}\yandex-rclone-control.exe"; Parameters: "link-menu off"; Flags: runhidden; RunOnceId: "RemoveContextMenu"
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM yandex-rclone-sync.exe"; Flags: runhidden; RunOnceId: "KillSync"
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM yandex-rclone-tray.exe"; Flags: runhidden; RunOnceId: "KillTray"
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM YandexDiskConfigurator.exe"; Flags: runhidden; RunOnceId: "KillConfigurator"
+
+[Registry]
+; Автозапуск индикатора в трее (демон синхронизации снимает control autostart off выше).
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; \
+    ValueType: none; ValueName: "Яндекс.Диск (индикатор)"; Flags: dontcreatekey uninsdeletevalue
+
+[UninstallDelete]
+Type: filesandordirs; Name: "{app}\icons"
+
+[Code]
+// Перед копированием файлов останавливаем работающие процессы прошлой версии:
+// занятый exe нельзя перезаписать (os error 32).
+procedure StopOldProcesses();
+var
+  ResultCode: Integer;
+begin
+  if FileExists(ExpandConstant('{app}\yandex-rclone-control.exe')) then
+    Exec(ExpandConstant('{app}\yandex-rclone-control.exe'), 'stop', '',
+         SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM yandex-rclone-sync.exe', '',
+       SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM yandex-rclone-tray.exe', '',
+       SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  // Старый мастер или панель могли остаться открытыми.
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM YandexDiskConfigurator.exe', '',
+       SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  StopOldProcesses();
+  Result := '';
+end;

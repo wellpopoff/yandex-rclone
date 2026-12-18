@@ -1,9 +1,12 @@
 //! Форма настроек синхронизации (аналог ConfigMain.qml, но в egui).
 //!
-//! Настройки разбиты по вкладкам, как категории в настройках плазмоида.
+//! Настройки разбиты по категориям, как в настройках плазмоида.
+//! Оформление — карточки и современные контролы из `crate::theme`.
 
 use eframe::egui;
 use serde_json::{json, Map, Value};
+
+use crate::theme;
 
 pub const CONFLICT_VALUES: &[(&str, &str)] = &[
     ("newer", "Более новый файл"),
@@ -26,7 +29,7 @@ pub const RENAME_STRATEGY_VALUES: &[(&str, &str)] = &[
     ("hash", "По содержимому, md5 (медленно, читает все файлы)"),
 ];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SettingsTab {
     Main,
     Conflicts,
@@ -38,16 +41,48 @@ pub enum SettingsTab {
     Advanced,
 }
 
-const TABS: &[(SettingsTab, &str)] = &[
-    (SettingsTab::Main, "Основное"),
-    (SettingsTab::Conflicts, "Конфликты"),
-    (SettingsTab::Safety, "Безопасность"),
-    (SettingsTab::Excludes, "Исключения"),
-    (SettingsTab::Notifications, "Уведомления"),
-    (SettingsTab::Links, "Ссылки"),
-    (SettingsTab::Integration, "Интеграция"),
-    (SettingsTab::Advanced, "Дополнительно"),
-];
+impl SettingsTab {
+    pub const ALL: [SettingsTab; 8] = [
+        SettingsTab::Main,
+        SettingsTab::Conflicts,
+        SettingsTab::Safety,
+        SettingsTab::Excludes,
+        SettingsTab::Notifications,
+        SettingsTab::Links,
+        SettingsTab::Integration,
+        SettingsTab::Advanced,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SettingsTab::Main => "Основное",
+            SettingsTab::Conflicts => "Конфликты",
+            SettingsTab::Safety => "Безопасность",
+            SettingsTab::Excludes => "Исключения",
+            SettingsTab::Notifications => "Уведомления",
+            SettingsTab::Links => "Ссылки",
+            SettingsTab::Integration => "Интеграция",
+            SettingsTab::Advanced => "Дополнительно",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            SettingsTab::Main => "Расписание, наблюдение за файлами, пути и автоматизация.",
+            SettingsTab::Conflicts => {
+                "Что делать, если один и тот же файл изменён локально и в облаке."
+            }
+            SettingsTab::Safety => "Ограничения на удаление и защита от зависших проходов.",
+            SettingsTab::Excludes => "Шаблоны файлов и папок, которые не нужно синхронизировать.",
+            SettingsTab::Notifications => {
+                "Системные уведомления о синхронизации, ошибках и конфликтах."
+            }
+            SettingsTab::Links => "Публичные ссылки на файлы из контекстного меню.",
+            SettingsTab::Integration => "Интеграция с проводником и рабочим столом.",
+            SettingsTab::Advanced => "Редко изменяемые параметры подключения rclone.",
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct SettingsForm {
@@ -326,13 +361,34 @@ impl SettingsForm {
         })
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            for (tab, label) in TABS {
-                ui.selectable_value(&mut self.tab, *tab, *label);
+    /// Боковое меню разделов настроек.
+    pub fn ui_sidebar(&mut self, ui: &mut egui::Ui) {
+        let p = theme::palette(ui.visuals().dark_mode);
+        ui.label(egui::RichText::new("РАЗДЕЛЫ").size(11.0).color(p.muted));
+        ui.add_space(6.0);
+        for tab in SettingsTab::ALL {
+            if theme::nav_item(ui, tab.label(), self.tab == tab).clicked() {
+                self.tab = tab;
             }
-        });
-        ui.separator();
+            ui.add_space(4.0);
+        }
+    }
+
+    /// Заголовок раздела и его карточки (без бокового меню и прокрутки).
+    pub fn ui_content(&mut self, ui: &mut egui::Ui) {
+        let p = theme::palette(ui.visuals().dark_mode);
+        ui.label(
+            egui::RichText::new(self.tab.label())
+                .size(22.0)
+                .color(p.text),
+        );
+        ui.add_space(2.0);
+        ui.label(
+            egui::RichText::new(self.tab.subtitle())
+                .size(13.0)
+                .color(p.muted),
+        );
+        ui.add_space(14.0);
         match self.tab {
             SettingsTab::Main => self.ui_main(ui),
             SettingsTab::Conflicts => self.ui_conflicts(ui),
@@ -345,328 +401,561 @@ impl SettingsForm {
         }
     }
 
+    /// Компактный вариант для страницы «Параметры» мастера установки:
+    /// слева меню разделов, справа карточки (прокрутка — внешняя).
+    pub fn ui(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_top(|ui| {
+            let height = ui.available_height().min(640.0).max(320.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(170.0, height),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    self.ui_sidebar(ui);
+                },
+            );
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(8.0);
+            ui.vertical(|ui| {
+                ui.set_width(ui.available_width());
+                self.ui_content(ui);
+            });
+        });
+    }
+
     fn ui_main(&mut self, ui: &mut egui::Ui) {
-        egui::Grid::new("settings-main")
-            .num_columns(2)
-            .spacing([12.0, 6.0])
-            .show(ui, |ui| {
-                ui.label("Интервал полной проверки, минут:");
-                ui.add(egui::DragValue::new(&mut self.interval_min).range(1..=1440));
-                ui.end_row();
-
-                ui.label("Одновременных передач:");
-                ui.add(egui::DragValue::new(&mut self.transfers).range(1..=32));
-                ui.end_row();
-
-                ui.label("Параллельных проверок:");
-                ui.add(egui::DragValue::new(&mut self.checkers).range(1..=64));
-                ui.end_row();
-
-                ui.label("Запросов к API в секунду:");
-                ui.add(egui::DragValue::new(&mut self.tpslimit).range(0..=50));
-                ui.end_row();
-
-                ui.label("Окно сравнения времени:");
-                ui.add(egui::TextEdit::singleline(&mut self.modify_window).desired_width(160.0));
-                ui.end_row();
-
-                ui.label("Лимит скорости:");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.bwlimit)
-                        .hint_text("пусто = без лимита, например 10M")
-                        .desired_width(220.0),
+        theme::card(
+            ui,
+            "Расписание и нагрузка",
+            "Полная проверка идёт по интервалу; число передач и проверок ограничивает нагрузку на диск и сеть.",
+            |ui| {
+                theme::row_number(
+                    ui,
+                    "Интервал полной проверки",
+                    "Как часто запускается полный обход всех папок. Наблюдатель синхронизирует изменения сразу.",
+                    &mut self.interval_min,
+                    1..=1440,
+                    " мин",
+                    130.0,
                 );
-                ui.end_row();
-
-                ui.label("Локальный каталог:");
-                ui.add(egui::TextEdit::singleline(&mut self.local_root).desired_width(300.0));
-                ui.end_row();
-
-                ui.label("Точка монтирования:");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.require_mount)
-                        .hint_text("пусто = не проверять")
-                        .desired_width(220.0),
+                theme::row_number(
+                    ui,
+                    "Одновременных передач",
+                    "Сколько файлов передаётся параллельно. 2–4 — безопасно для HDD.",
+                    &mut self.transfers,
+                    1..=32,
+                    "",
+                    130.0,
                 );
-                ui.end_row();
-            });
-
-        ui.add_space(6.0);
-        ui.checkbox(&mut self.track_renames, "Отслеживать переименования");
-        if self.track_renames {
-            ui.horizontal(|ui| {
-                ui.label("Стратегия переименований:");
-                egui::ComboBox::from_id_salt("rename-strategy")
-                    .selected_text(label_for(
+                theme::row_number(
+                    ui,
+                    "Параллельных проверок",
+                    "Число одновременных проверок файлов.",
+                    &mut self.checkers,
+                    1..=64,
+                    "",
+                    130.0,
+                );
+                theme::row_number(
+                    ui,
+                    "Запросов к API в секунду",
+                    "У Яндекса около 5 запросов/с; 4 — безопасное значение (0 — без ограничения).",
+                    &mut self.tpslimit,
+                    0..=50,
+                    "",
+                    130.0,
+                );
+                theme::row_text(
+                    ui,
+                    "Лимит скорости",
+                    "Пусто — без лимита. Например: 10M.",
+                    &mut self.bwlimit,
+                    "без лимита, например 10M",
+                    230.0,
+                );
+                theme::row_text(
+                    ui,
+                    "Окно сравнения времени",
+                    "Допуск при сравнении времени изменения файлов, например 2s.",
+                    &mut self.modify_window,
+                    "например 2s",
+                    230.0,
+                );
+            },
+        );
+        ui.add_space(12.0);
+        theme::card(
+            ui,
+            "Отслеживание изменений",
+            "Наблюдатель за локальными папками запускает синхронизацию сразу после правок.",
+            |ui| {
+                theme::row_toggle(
+                    ui,
+                    "Отслеживать переименования",
+                    "Сохраняет историю при переименовании файлов и папок.",
+                    &mut self.track_renames,
+                );
+                if self.track_renames {
+                    theme::row_combo(
+                        ui,
+                        "Стратегия переименований",
+                        "modtime использует время изменения и не читает файлы; hash считает md5.",
+                        "rename-strategy",
                         RENAME_STRATEGY_VALUES,
-                        &self.track_renames_strategy,
-                    ))
-                    .show_ui(ui, |ui| {
-                        for (value, label) in RENAME_STRATEGY_VALUES {
-                            ui.selectable_value(
-                                &mut self.track_renames_strategy,
-                                (*value).to_string(),
-                                *label,
-                            );
-                        }
-                    });
-            });
-            if self.track_renames_strategy == "hash" {
-                ui.colored_label(
-                    egui::Color32::from_rgb(220, 120, 60),
-                    "hash перечитывает все файлы для md5 на каждом цикле — \
-                     на HDD это сильно нагружает диск. Рекомендуется modtime.",
+                        &mut self.track_renames_strategy,
+                        340.0,
+                    );
+                    if self.track_renames_strategy == "hash" {
+                        theme::callout(
+                            ui,
+                            "hash перечитывает все файлы для md5 на каждом цикле — на HDD это сильно нагружает диск. Рекомендуется modtime.",
+                            true,
+                        );
+                        ui.add_space(8.0);
+                    }
+                }
+                theme::row_toggle(
+                    ui,
+                    "Наблюдать за файлами",
+                    "Мгновенная синхронизация изменений (inotify / FSEvents / ReadDirectoryChangesW).",
+                    &mut self.watch,
                 );
-            }
-        }
-        ui.checkbox(
-            &mut self.watch,
-            "Наблюдать за файлами (мгновенная синхронизация)",
+                if self.watch {
+                    theme::row_number(
+                        ui,
+                        "Задержка наблюдения",
+                        "Пауза после последнего изменения перед запуском синхронизации.",
+                        &mut self.watch_debounce_ms,
+                        500..=60_000,
+                        " мс",
+                        140.0,
+                    );
+                    theme::row_number(
+                        ui,
+                        "Пауза между циклами наблюдения",
+                        "Минимальный интервал между частичными циклами одной папки.",
+                        &mut self.watch_cooldown_seconds,
+                        30..=3600,
+                        " с",
+                        140.0,
+                    );
+                }
+            },
         );
-        if self.watch {
-            ui.horizontal(|ui| {
-                ui.label("Задержка наблюдения, мс:");
-                ui.add(
-                    egui::DragValue::new(&mut self.watch_debounce_ms).range(500..=60_000),
+        ui.add_space(12.0);
+        theme::card(
+            ui,
+            "Локальная папка",
+            "Где хранится локальная копия выбранных папок облака.",
+            |ui| {
+                theme::row_text(
+                    ui,
+                    "Локальный каталог",
+                    "Полный путь к папке синхронизации.",
+                    &mut self.local_root,
+                    "например F:\\YandexDisk",
+                    340.0,
                 );
-            });
-            ui.horizontal(|ui| {
-                ui.label("Пауза между циклами наблюдения, сек:");
-                ui.add(
-                    egui::DragValue::new(&mut self.watch_cooldown_seconds).range(30..=3600),
+                theme::row_text(
+                    ui,
+                    "Точка монтирования",
+                    "Если папка на отдельном диске — демон не начнёт работу, пока диск не смонтирован. На Windows не используется.",
+                    &mut self.require_mount,
+                    "пусто — не проверять",
+                    240.0,
                 );
-            });
-        }
-        ui.checkbox(
-            &mut self.update_auto_check,
-            "Проверять обновления раз в сутки",
+            },
         );
-        ui.checkbox(&mut self.create_empty_dirs, "Синхронизировать пустые папки");
-        ui.checkbox(
-            &mut self.delete_empty_folders,
-            "Удалять в облаке при очистке локальной папки",
+        ui.add_space(12.0);
+        theme::card(
+            ui,
+            "Автоматизация",
+            "Обновления, пустые папки и запуск службы при входе в систему.",
+            |ui| {
+                theme::row_toggle(
+                    ui,
+                    "Проверять обновления раз в сутки",
+                    "Ежедневная фоновая проверка GitHub Releases; установка — только по подтверждению.",
+                    &mut self.update_auto_check,
+                );
+                theme::row_toggle(
+                    ui,
+                    "Синхронизировать пустые папки",
+                    "Создавать и хранить пустые каталоги в облаке.",
+                    &mut self.create_empty_dirs,
+                );
+                theme::row_toggle(
+                    ui,
+                    "Удалять в облаке при очистке локальной папки",
+                    "Если удалить всю папку локально, она удалится и в облаке. Отключайте, если боитесь случайного удаления.",
+                    &mut self.delete_empty_folders,
+                );
+                theme::row_toggle(
+                    ui,
+                    "Запускать службу при входе",
+                    "Демон синхронизации и индикатор запускаются автоматически.",
+                    &mut self.autostart,
+                );
+            },
         );
-        ui.checkbox(&mut self.autostart, "Запускать службу при входе");
     }
 
     fn ui_conflicts(&mut self, ui: &mut egui::Ui) {
-        egui::Grid::new("settings-conflicts")
-            .num_columns(2)
-            .spacing([12.0, 6.0])
-            .show(ui, |ui| {
-                ui.label("Побеждает:");
-                egui::ComboBox::from_id_salt("conflict-resolve")
-                    .selected_text(label_for(CONFLICT_VALUES, &self.conflict_resolve))
-                    .show_ui(ui, |ui| {
-                        for (value, label) in CONFLICT_VALUES {
-                            ui.selectable_value(
-                                &mut self.conflict_resolve,
-                                (*value).to_string(),
-                                *label,
-                            );
-                        }
-                    });
-                ui.end_row();
-
-                ui.label("Проигравший:");
-                egui::ComboBox::from_id_salt("conflict-loser")
-                    .selected_text(label_for(LOSER_VALUES, &self.conflict_loser))
-                    .show_ui(ui, |ui| {
-                        for (value, label) in LOSER_VALUES {
-                            ui.selectable_value(
-                                &mut self.conflict_loser,
-                                (*value).to_string(),
-                                *label,
-                            );
-                        }
-                    });
-                ui.end_row();
-
-                ui.label("Суффикс:");
-                ui.add(egui::TextEdit::singleline(&mut self.conflict_suffix).desired_width(140.0));
-                ui.end_row();
-            });
-        ui.add_space(6.0);
-        ui.label(
-            "«Удалить» оставляет одну актуальную версию без дубликатов: \
-             проигравший файл уходит в корзину облака.",
+        let _ = theme::card(
+            ui,
+            "Политика разрешения конфликтов",
+            "Конфликт возникает, когда один файл изменён и локально, и в облаке.",
+            |ui| {
+                theme::row_combo(
+                    ui,
+                    "Побеждает",
+                    "Какая версия файла считается основной.",
+                    "conflict-resolve",
+                    CONFLICT_VALUES,
+                    &mut self.conflict_resolve,
+                    300.0,
+                );
+                theme::row_combo(
+                    ui,
+                    "Проигравший",
+                    "Что делать с проигравшей копией файла.",
+                    "conflict-loser",
+                    LOSER_VALUES,
+                    &mut self.conflict_loser,
+                    320.0,
+                );
+                if self.conflict_loser == "pathname" {
+                    theme::row_text(
+                        ui,
+                        "Суффикс",
+                        "Добавляется к имени проигравшей копии.",
+                        &mut self.conflict_suffix,
+                        "conflict",
+                        180.0,
+                    );
+                }
+                theme::callout(
+                    ui,
+                    "«Удалить» оставляет одну актуальную версию без дубликатов: проигравший файл уходит в корзину облака.",
+                    false,
+                );
+            },
         );
     }
 
     fn ui_safety(&mut self, ui: &mut egui::Ui) {
-        egui::Grid::new("settings-safety")
-            .num_columns(2)
-            .spacing([12.0, 6.0])
-            .show(ui, |ui| {
-                ui.label("Максимум удалений за проход (файлов):")
-                    .on_hover_text("0 — без ограничения. Это число файлов, а не проценты.");
-                ui.add(egui::DragValue::new(&mut self.max_delete).range(0..=100_000));
-                ui.end_row();
-
-                ui.label("Максимум удаляемого объёма:");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.max_delete_size)
-                        .hint_text("например 1G")
-                        .desired_width(140.0),
+        theme::card(
+            ui,
+            "Защита от массовых удалений",
+            "Ограничивает число и объём удаляемых файлов за один проход. 0 означает «без ограничения».",
+            |ui| {
+                theme::row_number(
+                    ui,
+                    "Максимум удалений за проход",
+                    "Число файлов, а не проценты.",
+                    &mut self.max_delete,
+                    0..=100_000,
+                    " файлов",
+                    150.0,
                 );
-                ui.end_row();
-
-                ui.label("Возраст блокировки bisync:");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.max_lock)
-                        .hint_text("например 2m")
-                        .desired_width(100.0),
+                theme::row_text(
+                    ui,
+                    "Максимум удаляемого объёма",
+                    "Например 1G; пусто — без ограничения.",
+                    &mut self.max_delete_size,
+                    "например 1G",
+                    150.0,
                 );
-                ui.end_row();
-
-                ui.label("Попыток до исключения файла:");
-                ui.add(egui::DragValue::new(&mut self.skip_after_failures).range(1..=100));
-                ui.end_row();
-
-                ui.label("Максимальная длительность прохода, минут:");
-                ui.add(egui::DragValue::new(&mut self.max_run_minutes).range(1..=1440));
-                ui.end_row();
-
-                ui.label("Остановка при отсутствии прогресса, минут:");
-                ui.add(egui::DragValue::new(&mut self.stall_minutes).range(1..=120));
-                ui.end_row();
-            });
-        ui.add_space(6.0);
-        ui.label(
-            "Защита от массовых удалений и зависших проходов. \
-             Значения 0 в файле настроек означают «без ограничения» там, где это поддерживается.",
+                theme::row_text(
+                    ui,
+                    "Возраст блокировки bisync",
+                    "Блокировка старше этого времени считается устаревшей, например 2m.",
+                    &mut self.max_lock,
+                    "например 2m",
+                    150.0,
+                );
+            },
+        );
+        ui.add_space(12.0);
+        theme::card(
+            ui,
+            "Пропуски и зависшие проходы",
+            "Повреждённые файлы исключаются после нескольких ошибок, а зависший rclone останавливается watchdog-таймером.",
+            |ui| {
+                theme::row_number(
+                    ui,
+                    "Попыток до исключения файла",
+                    "После стольких ошибок файл исключается из прохода, чтобы не блокировать всю папку.",
+                    &mut self.skip_after_failures,
+                    1..=100,
+                    " попыток",
+                    150.0,
+                );
+                theme::row_number(
+                    ui,
+                    "Максимальная длительность прохода",
+                    "Проход дольше этого времени прерывается.",
+                    &mut self.max_run_minutes,
+                    1..=1440,
+                    " мин",
+                    150.0,
+                );
+                theme::row_number(
+                    ui,
+                    "Остановка при отсутствии прогресса",
+                    "Если прогресса нет дольше этого времени, проход останавливается.",
+                    &mut self.stall_minutes,
+                    1..=120,
+                    " мин",
+                    150.0,
+                );
+            },
         );
     }
 
     fn ui_excludes(&mut self, ui: &mut egui::Ui) {
-        ui.label("Шаблоны исключений, по одному в строке:");
-        ui.add(
-            egui::TextEdit::multiline(&mut self.excludes)
-                .desired_rows(14)
-                .desired_width(f32::INFINITY)
-                .code_editor(),
+        theme::card(
+            ui,
+            "Шаблоны исключений",
+            "Файлы и папки, которые не синхронизируются. По одному шаблону в строке.",
+            |ui| {
+                let p = theme::palette(ui.visuals().dark_mode);
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.excludes)
+                        .desired_rows(12)
+                        .desired_width(f32::INFINITY)
+                        .code_editor()
+                        .margin(egui::Margin::same(10)),
+                );
+                ui.add_space(10.0);
+                ui.label(
+                    egui::RichText::new("Добавить готовые наборы:")
+                        .size(12.0)
+                        .color(p.muted),
+                );
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if theme::button(ui, "Зависимости", theme::ButtonKind::Secondary).clicked()
+                    {
+                        add_lines(
+                            &mut self.excludes,
+                            &[
+                                "**/node_modules/**",
+                                "**/.deps/**",
+                                "**/.deps-macos/**",
+                                "**/.venv*/**",
+                                "**/venv/**",
+                                "**/__pycache__/**",
+                                "**/*.pyc",
+                            ],
+                        );
+                    }
+                    if theme::button(ui, "Сборка", theme::ButtonKind::Secondary).clicked() {
+                        add_lines(
+                            &mut self.excludes,
+                            &["**/dist/**", "**/build/**", "**/_toolchain/**"],
+                        );
+                    }
+                    if theme::button(ui, "Временные", theme::ButtonKind::Secondary).clicked()
+                    {
+                        add_lines(
+                            &mut self.excludes,
+                            &[
+                                "~$*",
+                                ".~lock.*",
+                                "*.tmp",
+                                ".goutputstream-*",
+                                ".DS_Store",
+                                "desktop.ini",
+                            ],
+                        );
+                    }
+                });
+            },
         );
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("Зависимости").clicked() {
-                add_lines(
-                    &mut self.excludes,
-                    &[
-                        "**/node_modules/**",
-                        "**/.deps/**",
-                        "**/.deps-macos/**",
-                        "**/.venv*/**",
-                        "**/venv/**",
-                        "**/__pycache__/**",
-                        "**/*.pyc",
-                    ],
-                );
-            }
-            if ui.button("Сборка").clicked() {
-                add_lines(
-                    &mut self.excludes,
-                    &["**/dist/**", "**/build/**", "**/_toolchain/**"],
-                );
-            }
-            if ui.button("Временные").clicked() {
-                add_lines(
-                    &mut self.excludes,
-                    &[
-                        "~$*",
-                        ".~lock.*",
-                        "*.tmp",
-                        ".goutputstream-*",
-                        ".DS_Store",
-                        "desktop.ini",
-                    ],
-                );
-            }
-        });
     }
 
     fn ui_notifications(&mut self, ui: &mut egui::Ui) {
-        ui.checkbox(&mut self.notify_done, "Сообщать о завершении синхронизации");
-        ui.checkbox(&mut self.notify_errors, "Сообщать об ошибках");
-        ui.checkbox(&mut self.notify_conflicts, "Сообщать о конфликтах");
-        ui.add_space(6.0);
-        ui.label("Уведомления показываются через системный центр уведомлений.");
+        theme::card(
+            ui,
+            "Уведомления",
+            "Показываются через системный центр уведомлений Windows.",
+            |ui| {
+                theme::row_toggle(
+                    ui,
+                    "Сообщать о завершении синхронизации",
+                    "Когда проход завершился и изменения переданы.",
+                    &mut self.notify_done,
+                );
+                theme::row_toggle(
+                    ui,
+                    "Сообщать об ошибках",
+                    "При ошибке синхронизации или потере связи с облаком.",
+                    &mut self.notify_errors,
+                );
+                theme::row_toggle(
+                    ui,
+                    "Сообщать о конфликтах",
+                    "Если rclone обнаружил конфликт версий файла.",
+                    &mut self.notify_conflicts,
+                );
+                theme::callout(
+                    ui,
+                    "Кнопка «Завершить и передать» всегда сообщает о завершении синхронизации.",
+                    false,
+                );
+            },
+        );
     }
 
     fn ui_links(&mut self, ui: &mut egui::Ui) {
-        ui.checkbox(
-            &mut self.links_enabled,
-            "Включить публичные ссылки (контекстное меню, плазмоид)",
-        );
-        ui.add_enabled_ui(self.links_enabled, |ui| {
-            ui.checkbox(&mut self.links_copy, "Копировать ссылку в буфер обмена");
-            ui.checkbox(&mut self.links_notify, "Показывать уведомление о ссылке");
-            ui.checkbox(
-                &mut self.links_upload,
-                "Загружать файл в облако перед публикацией",
-            );
-            ui.horizontal(|ui| {
-                ui.label("Remote для ссылок:");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.links_remote)
-                        .hint_text("пусто = основной remote")
-                        .desired_width(200.0),
+        theme::card(
+            ui,
+            "Публичные ссылки",
+            "Пункт «Яндекс.Диск» в контекстном меню проводника (и в плазмоиде на Linux).",
+            |ui| {
+                theme::row_toggle(
+                    ui,
+                    "Включить публичные ссылки",
+                    "Добавляет действие «Создать публичную ссылку» в контекстное меню.",
+                    &mut self.links_enabled,
                 );
-            });
-        });
-        ui.add_space(6.0);
-        ui.label(
-            "Ссылка создаётся через `rclone link`. Файл вне папки синхронизации \
-             при необходимости сначала загружается в облако.",
+                ui.add_enabled_ui(self.links_enabled, |ui| {
+                    theme::row_toggle(
+                        ui,
+                        "Копировать ссылку в буфер обмена",
+                        "После создания ссылка сразу готова для вставки.",
+                        &mut self.links_copy,
+                    );
+                    theme::row_toggle(
+                        ui,
+                        "Показывать уведомление о ссылке",
+                        "Всплывающее уведомление с результатом операции.",
+                        &mut self.links_notify,
+                    );
+                    theme::row_toggle(
+                        ui,
+                        "Загружать файл в облако перед публикацией",
+                        "Если файл ещё не синхронизирован, он сначала загружается в облако.",
+                        &mut self.links_upload,
+                    );
+                    theme::row_text(
+                        ui,
+                        "Remote для ссылок",
+                        "Пусто — используется основной remote.",
+                        &mut self.links_remote,
+                        "например yandex-oauth",
+                        230.0,
+                    );
+                });
+                theme::callout(
+                    ui,
+                    "Ссылка создаётся через rclone link. Файл вне папки синхронизации при необходимости сначала загружается в облако.",
+                    false,
+                );
+            },
         );
     }
 
     fn ui_integration(&mut self, ui: &mut egui::Ui) {
         if cfg!(target_os = "macos") {
-            ui.label("На macOS виджет панели KDE и меню Dolphin не используются.");
-            ui.label("Синхронизация запускается через LaunchAgent; трей в Rust-версии пока не реализован.");
+            theme::card(
+                ui,
+                "Интеграция",
+                "На macOS пункт Finder и индикатор в строке меню настраиваются мастером установки.",
+                |ui| {
+                    theme::hint(ui, "Дополнительных параметров интеграции нет.");
+                },
+            );
             return;
         }
-        ui.checkbox(
-            &mut self.panel_widget,
-            "Показывать виджет «Яндекс.Диск» в панели KDE",
-        );
-        ui.checkbox(
-            &mut self.dolphin,
-            "Добавить пункт «Яндекс.Диск — ссылка» в Dolphin",
-        );
-        ui.checkbox(&mut self.desktop_shortcut, "Создать ярлык на рабочем столе");
-        ui.add_space(6.0);
-        ui.label(
-            "Эти пункты применяются установщиком. Виджет панели — это сам плазмоид;              пункт Dolphin создаёт публичные ссылки из контекстного меню.",
+        if cfg!(windows) {
+            theme::card(
+                ui,
+                "Интеграция с проводником",
+                "Быстрый доступ к публичным ссылкам и ярлык на рабочем столе.",
+                |ui| {
+                    theme::row_toggle(
+                        ui,
+                        "Пункт в контекстном меню проводника",
+                        "Пункт «Яндекс.Диск» для файлов и папок в контекстном меню Windows.",
+                        &mut self.dolphin,
+                    );
+                    theme::row_toggle(
+                        ui,
+                        "Ярлык на рабочем столе",
+                        "Создаётся мастером установки; параметр сохраняется для следующих установок.",
+                        &mut self.desktop_shortcut,
+                    );
+                    theme::callout(
+                        ui,
+                        "Пункт контекстного меню применяется сразу при сохранении настроек. Ярлык на рабочем столе создаётся мастером установки.",
+                        false,
+                    );
+                },
+            );
+            return;
+        }
+        theme::card(
+            ui,
+            "Интеграция с рабочим столом",
+            "Виджет панели KDE, пункт Dolphin и ярлык на рабочем столе.",
+            |ui| {
+                theme::row_toggle(
+                    ui,
+                    "Показывать виджет в панели KDE",
+                    "Виджет «Яндекс.Диск» на панели Plasma.",
+                    &mut self.panel_widget,
+                );
+                theme::row_toggle(
+                    ui,
+                    "Пункт «Яндекс.Диск — ссылка» в Dolphin",
+                    "Создание публичных ссылок из контекстного меню Dolphin.",
+                    &mut self.dolphin,
+                );
+                theme::row_toggle(
+                    ui,
+                    "Создать ярлык на рабочем столе",
+                    "Ярлык создаётся установщиком.",
+                    &mut self.desktop_shortcut,
+                );
+                theme::callout(
+                    ui,
+                    "Эти пункты применяются установщиком. Виджет панели — это сам плазмоид; пункт Dolphin создаёт публичные ссылки из контекстного меню.",
+                    false,
+                );
+            },
         );
     }
 
     fn ui_advanced(&mut self, ui: &mut egui::Ui) {
-        egui::Grid::new("settings-advanced")
-            .num_columns(2)
-            .spacing([12.0, 6.0])
-            .show(ui, |ui| {
-                ui.label("rclone remote:");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.remote)
-                        .hint_text("yandex")
-                        .desired_width(180.0),
+        theme::card(
+            ui,
+            "Подключение rclone",
+            "Меняйте remote и подкаталог только если понимаете, что делаете: это меняет источник синхронизации.",
+            |ui| {
+                theme::row_text(
+                    ui,
+                    "rclone remote",
+                    "Имя remote из rclone.conf.",
+                    &mut self.remote,
+                    "yandex",
+                    210.0,
                 );
-                ui.end_row();
-
-                ui.label("Подкаталог в облаке:");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.remote_root)
-                        .hint_text("пусто = корень remote")
-                        .desired_width(220.0),
+                theme::row_text(
+                    ui,
+                    "Подкаталог в облаке",
+                    "Пусто — корень remote.",
+                    &mut self.remote_root,
+                    "пусто — корень remote",
+                    240.0,
                 );
-                ui.end_row();
-            });
-        ui.add_space(6.0);
-        ui.colored_label(
-            egui::Color32::from_rgb(200, 150, 60),
-            "Меняйте remote и подкаталог только если понимаете, что делаете: \
-             это меняет источник синхронизации.",
+                theme::callout(
+                    ui,
+                    "При смене remote или подкаталога кэш облачных папок сбрасывается.",
+                    true,
+                );
+            },
         );
     }
 }
@@ -684,14 +973,6 @@ fn add_lines(target: &mut String, lines: &[&str]) {
         }
     }
     *target = existing.join("\n");
-}
-
-fn label_for(values: &[(&str, &str)], current: &str) -> String {
-    values
-        .iter()
-        .find(|(value, _)| *value == current)
-        .map(|(_, label)| (*label).to_string())
-        .unwrap_or_else(|| current.to_string())
 }
 
 #[cfg(test)]

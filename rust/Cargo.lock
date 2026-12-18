@@ -3990,7 +3990,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "yandex-rclone-control"
-version = "2.0.14"
+version = "2.1.3"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -4001,7 +4001,7 @@ dependencies = [
 
 [[package]]
 name = "yandex-rclone-core"
-version = "2.0.14"
+version = "2.1.3"
 dependencies = [
  "chrono",
  "fs2",
@@ -4013,7 +4013,7 @@ dependencies = [
 
 [[package]]
 name = "yandex-rclone-installer"
-version = "2.0.14"
+version = "2.1.3"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -4022,18 +4022,19 @@ dependencies = [
 
 [[package]]
 name = "yandex-rclone-installer-gui"
-version = "2.0.14"
+version = "2.1.3"
 dependencies = [
  "anyhow",
  "eframe",
  "serde_json",
+ "winreg",
  "yandex-rclone-core",
  "yandex-rclone-setup",
 ]
 
 [[package]]
 name = "yandex-rclone-link"
-version = "2.0.14"
+version = "2.1.3"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -4043,7 +4044,7 @@ dependencies = [
 
 [[package]]
 name = "yandex-rclone-setup"
-version = "2.0.14"
+version = "2.1.3"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -4052,7 +4053,7 @@ dependencies = [
 
 [[package]]
 name = "yandex-rclone-sync"
-version = "2.0.14"
+version = "2.1.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -4066,7 +4067,7 @@ dependencies = [
 
 [[package]]
 name = "yandex-rclone-tray"
-version = "2.0.14"
+version = "2.1.3"
 dependencies = [
  "anyhow",
  "image",

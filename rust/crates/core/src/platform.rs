@@ -641,6 +641,31 @@ pub fn autostart(exe: &Path, enabled: bool) -> Result<(), String> {
     }
 }
 
+/// Автозапуск индикатора в трее (Windows: отдельное значение в реестре `Run`).
+/// Отдельное имя нужно, чтобы не перезаписывать автозапуск демона синхронизации.
+pub fn tray_autostart(exe: &Path, enabled: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        return windows::set_tray_autostart(exe, enabled);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (exe, enabled);
+        Ok(())
+    }
+}
+
+pub fn tray_autostart_enabled() -> bool {
+    #[cfg(windows)]
+    {
+        return windows::tray_autostart_enabled();
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Ставит/убирает Finder Quick Action (macOS). На других ОС — no-op.
 pub fn finder_quick_action(enabled: bool, menu_exe: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
@@ -876,6 +901,7 @@ mod windows {
 
     const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
     const RUN_NAME: &str = "Яндекс.Диск";
+    const RUN_TRAY_NAME: &str = "Яндекс.Диск (индикатор)";
     const MENU_ROOTS: [&str; 2] = [
         r"Software\Classes\*\shell\Яндекс.Диск",
         r"Software\Classes\Directory\shell\Яндекс.Диск",
@@ -930,7 +956,11 @@ mod windows {
             .ok()
             .and_then(|text| text.trim().parse::<u32>().ok())
         {
-            return pid;
+            // PID-файл мог остаться после аварийного завершения или перезагрузки:
+            // не отдаём мёртвый PID, а смотрим актуальный status.json.
+            if process_alive(pid) {
+                return pid;
+            }
         }
         // Демон, запущенный из автозапуска, pid-файл не пишет — берём из status.json.
         fs::read_to_string(paths::status_path())
@@ -984,29 +1014,41 @@ mod windows {
         Ok(())
     }
 
-    fn run_value() -> Option<String> {
+    fn run_value_named(name: &str) -> Option<String> {
         RegKey::predef(HKEY_CURRENT_USER)
             .open_subkey_with_flags(RUN_KEY, KEY_READ)
             .ok()?
-            .get_value::<String, _>(RUN_NAME)
+            .get_value::<String, _>(name)
             .ok()
     }
 
-    fn set_run_value(value: &str) -> Result<(), String> {
+    fn run_value() -> Option<String> {
+        run_value_named(RUN_NAME)
+    }
+
+    fn set_run_named(name: &str, value: &str) -> Result<(), String> {
         let key = RegKey::predef(HKEY_CURRENT_USER)
             .create_subkey(RUN_KEY)
             .map_err(|err| err.to_string())?
             .0;
-        key.set_value(RUN_NAME, &value.to_string())
+        key.set_value(name, &value.to_string())
             .map_err(|err| err.to_string())
     }
 
-    fn remove_run_value() {
+    fn set_run_value(value: &str) -> Result<(), String> {
+        set_run_named(RUN_NAME, value)
+    }
+
+    fn remove_run_named(name: &str) {
         if let Ok(key) =
             RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE)
         {
-            let _ = key.delete_value(RUN_NAME);
+            let _ = key.delete_value(name);
         }
+    }
+
+    fn remove_run_value() {
+        remove_run_named(RUN_NAME);
     }
 
     pub fn service(args: &[&str]) -> Option<ServiceResult> {
@@ -1060,6 +1102,20 @@ mod windows {
             remove_run_value();
             Ok(())
         }
+    }
+
+    pub fn set_tray_autostart(exe: &Path, enabled: bool) -> Result<(), String> {
+        if enabled {
+            let cmd = format!("\"{}\"", exe.display());
+            set_run_named(RUN_TRAY_NAME, &cmd)
+        } else {
+            remove_run_named(RUN_TRAY_NAME);
+            Ok(())
+        }
+    }
+
+    pub fn tray_autostart_enabled() -> bool {
+        run_value_named(RUN_TRAY_NAME).is_some()
     }
 
     pub fn set_context_menu(menu_exe: &Path, enabled: bool) -> Result<(), String> {

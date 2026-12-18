@@ -1,5 +1,7 @@
 //! Rust-трей (Linux SNI через ksni 0.3). Действия делегируются `control`.
 
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 #[cfg(target_os = "linux")]
 fn main() {
     if let Err(err) = linux::run() {
@@ -346,14 +348,23 @@ mod windows_tray {
 
     const GWLP_USERDATA: i32 = -21;
 
-    const ID_SYNC: u32 = 1;
-    const ID_PAUSE: u32 = 2;
-    const ID_FOLDER: u32 = 3;
-    const ID_LOG: u32 = 4;
-    const ID_RESTART: u32 = 5;
-    const ID_EXIT: u32 = 6;
-    const ID_SETTINGS: u32 = 7;
-    const ID_HANDOFF: u32 = 8;
+    const ID_PANEL: u32 = 1;
+    const ID_SYNC: u32 = 2;
+    const ID_HANDOFF: u32 = 3;
+    const ID_PAUSE: u32 = 4;
+    const ID_START: u32 = 5;
+    const ID_FOLDERS: u32 = 6;
+    const ID_CONFLICTS: u32 = 7;
+    const ID_SKIPPED: u32 = 8;
+    const ID_UPDATES: u32 = 9;
+    const ID_SETTINGS: u32 = 10;
+    const ID_FOLDER: u32 = 11;
+    const ID_LOG: u32 = 12;
+    const ID_WEB: u32 = 13;
+    const ID_RESYNC: u32 = 14;
+    const ID_RETRY: u32 = 15;
+    const ID_RESTART: u32 = 16;
+    const ID_EXIT: u32 = 17;
 
     #[repr(C)]
     struct Point {
@@ -483,6 +494,32 @@ mod windows_tray {
         folder: String,
         error: Option<String>,
         paused: bool,
+        percent: Option<f64>,
+        folders_done: Option<u64>,
+        folders_total: Option<u64>,
+        last_ok: Option<String>,
+        conflicts: usize,
+        skipped: usize,
+        update_latest: Option<String>,
+    }
+
+    fn open_panel(tab: Option<&str>) {
+        let exe = platform::app_path("YandexDiskConfigurator");
+        let exe = if exe.exists() {
+            exe
+        } else {
+            paths::install_dir().join("YandexDiskConfigurator.exe")
+        };
+        let args: Vec<&str> = match tab {
+            Some(value) => vec!["--panel", "--tab", value],
+            None => vec!["--panel"],
+        };
+        if !platform::spawn_detached(&exe, &args) {
+            platform::message(
+                "Яндекс.Диск",
+                "Не удалось открыть панель управления (YandexDiskConfigurator.exe).",
+            );
+        }
     }
 
     fn wide(text: &str) -> Vec<u16> {
@@ -587,6 +624,53 @@ mod windows_tray {
         if paused {
             state = "paused".to_string();
         }
+        let percent = status.data.get("percent").and_then(|value| value.as_f64());
+        let folders_done = status
+            .data
+            .get("foldersDone")
+            .and_then(|value| value.as_u64());
+        let folders_total = status
+            .data
+            .get("foldersTotal")
+            .and_then(|value| value.as_u64());
+        let conflicts = status
+            .data
+            .get("conflictCount")
+            .and_then(|value| value.as_u64())
+            .map(|value| value as usize)
+            .or_else(|| {
+                status
+                    .data
+                    .get("conflicts")
+                    .and_then(|value| value.as_array())
+                    .map(|items| items.len())
+            })
+            .unwrap_or(0);
+        let skipped = status
+            .data
+            .get("skipped")
+            .and_then(|value| value.as_array())
+            .map(|items| items.len())
+            .unwrap_or(0);
+        let update_latest = std::fs::read_to_string(paths::update_state())
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .and_then(|value| {
+                let available = value
+                    .get("available")
+                    .and_then(|item| item.as_bool())
+                    .unwrap_or(false);
+                let latest = value
+                    .get("latest")
+                    .and_then(|item| item.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if available && !latest.is_empty() {
+                    Some(latest)
+                } else {
+                    None
+                }
+            });
         TrayState {
             hwnd: 0,
             state,
@@ -595,7 +679,36 @@ mod windows_tray {
             folder: status.get_str("folder").unwrap_or_default(),
             error: status.get_str("lastError"),
             paused,
+            percent,
+            folders_done,
+            folders_total,
+            last_ok: status.get_str("lastOk"),
+            conflicts,
+            skipped,
+            update_latest,
         }
+    }
+
+    fn tooltip(state: &TrayState) -> String {
+        let mut text = format!("Яндекс.Диск — {}", state_text(&state.state));
+        if state.state == "syncing" {
+            if let Some(percent) = state.percent {
+                text.push_str(&format!(" · {percent:.0}%"));
+            }
+            if let (Some(done), Some(total)) = (state.folders_done, state.folders_total) {
+                text.push_str(&format!(" ({done}/{total})"));
+            }
+            if !state.folder.is_empty() {
+                let folder: String = state.folder.chars().take(40).collect();
+                text.push_str(&format!(" · {folder}"));
+            }
+        } else if state.state == "error" || state.state == "offline" {
+            if let Some(error) = &state.error {
+                let short: String = error.chars().take(70).collect();
+                text.push_str(&format!(" · {short}"));
+            }
+        }
+        text
     }
 
     fn refresh(state: &mut TrayState) {
@@ -604,6 +717,13 @@ mod windows_tray {
         state.folder = next.folder;
         state.error = next.error;
         state.paused = next.paused;
+        state.percent = next.percent;
+        state.folders_done = next.folders_done;
+        state.folders_total = next.folders_total;
+        state.last_ok = next.last_ok;
+        state.conflicts = next.conflicts;
+        state.skipped = next.skipped;
+        state.update_latest = next.update_latest;
         if state.icon_state != state.state {
             if state.icon != 0 {
                 unsafe {
@@ -613,8 +733,8 @@ mod windows_tray {
             state.icon = load_icon(icon_file(&state.state));
             state.icon_state = state.state.clone();
         }
-        let tooltip = format!("Яндекс.Диск — {}", state_text(&state.state));
-        let nid = base_nid(state.hwnd, state.icon, &tooltip);
+        let tip = tooltip(state);
+        let nid = base_nid(state.hwnd, state.icon, &tip);
         unsafe {
             Shell_NotifyIconW(NIM_MODIFY, &nid);
         }
@@ -632,21 +752,34 @@ mod windows_tray {
 
     unsafe fn show_menu(state: &mut TrayState) -> u32 {
         let menu = CreatePopupMenu();
-        append(menu, MF_STRING | MF_GRAYED, 0, state_text(&state.state));
+        let mut header = format!("Яндекс.Диск — {}", state_text(&state.state));
+        if state.state == "syncing" {
+            if let Some(percent) = state.percent {
+                header.push_str(&format!(" · {percent:.0}%"));
+            }
+            if let (Some(done), Some(total)) = (state.folders_done, state.folders_total) {
+                header.push_str(&format!(" ({done}/{total})"));
+            }
+        }
+        append(menu, MF_STRING | MF_GRAYED, 0, &header);
         if !state.folder.is_empty() {
-            append(
-                menu,
-                MF_STRING | MF_GRAYED,
-                0,
-                &format!("Папка: {}", state.folder),
-            );
+            let text = format!("Папка: {}", state.folder);
+            append(menu, MF_STRING | MF_GRAYED, 0, &text);
         }
         if let Some(error) = &state.error {
-            append(menu, MF_STRING | MF_GRAYED, 0, &format!("Ошибка: {error}"));
+            let short: String = error.chars().take(80).collect();
+            let text = format!("Ошибка: {short}");
+            append(menu, MF_STRING | MF_GRAYED, 0, &text);
+        }
+        if let Some(last_ok) = &state.last_ok {
+            let when: String = last_ok.replace('T', " ").chars().take(16).collect();
+            let text = format!("Последняя: {when}");
+            append(menu, MF_STRING | MF_GRAYED, 0, &text);
         }
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-        append(menu, MF_STRING, ID_SYNC as usize, "Синхронизировать");
-        append(menu, MF_STRING, ID_HANDOFF as usize, "Передать изменения");
+        append(menu, MF_STRING, ID_PANEL as usize, "Открыть панель");
+        append(menu, MF_STRING, ID_SYNC as usize, "Синхронизировать сейчас");
+        append(menu, MF_STRING, ID_HANDOFF as usize, "Завершить и передать");
         append(
             menu,
             MF_STRING,
@@ -657,10 +790,40 @@ mod windows_tray {
                 "Пауза"
             },
         );
+        if state.state == "stopped" {
+            append(menu, MF_STRING, ID_START as usize, "Запустить службу");
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        append(menu, MF_STRING, ID_FOLDERS as usize, "Папки синхронизации…");
+        let conflicts_label = if state.conflicts > 0 {
+            format!("Конфликты: {}…", state.conflicts)
+        } else {
+            "Конфликты: нет".to_string()
+        };
+        append(menu, MF_STRING, ID_CONFLICTS as usize, &conflicts_label);
+        let skipped_label = if state.skipped > 0 {
+            format!("Пропущенные файлы: {}…", state.skipped)
+        } else {
+            "Пропущенные файлы: нет".to_string()
+        };
+        append(menu, MF_STRING, ID_SKIPPED as usize, &skipped_label);
+        let updates_label = match &state.update_latest {
+            Some(latest) => format!("Доступно обновление {latest}…"),
+            None => "Обновления…".to_string(),
+        };
+        append(menu, MF_STRING, ID_UPDATES as usize, &updates_label);
+        append(menu, MF_STRING, ID_SETTINGS as usize, "Настройки…");
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         append(menu, MF_STRING, ID_FOLDER as usize, "Открыть папку");
         append(menu, MF_STRING, ID_LOG as usize, "Журнал");
-        append(menu, MF_STRING, ID_SETTINGS as usize, "Настройки…");
+        append(menu, MF_STRING, ID_WEB as usize, "Яндекс.Диск в браузере");
+        append(
+            menu,
+            MF_STRING,
+            ID_RESYNC as usize,
+            "Пересинхронизировать все папки",
+        );
+        append(menu, MF_STRING, ID_RETRY as usize, "Повторить пропущенные");
         append(menu, MF_STRING, ID_RESTART as usize, "Перезапустить службу");
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         append(menu, MF_STRING, ID_EXIT as usize, "Выход");
@@ -684,12 +847,21 @@ mod windows_tray {
 
     unsafe fn handle_menu(state: &mut TrayState, command: u32) {
         match command {
+            ID_PANEL => open_panel(None),
             ID_SYNC => run_control("sync"),
             ID_HANDOFF => run_control("handoff"),
             ID_PAUSE => run_control(if state.paused { "resume" } else { "pause" }),
+            ID_START => run_control("start"),
+            ID_FOLDERS => open_panel(Some("folders")),
+            ID_CONFLICTS => open_panel(Some("conflicts")),
+            ID_SKIPPED => open_panel(Some("skipped")),
+            ID_UPDATES => open_panel(Some("updates")),
+            ID_SETTINGS => open_panel(Some("settings")),
             ID_FOLDER => run_control("open-folder"),
             ID_LOG => run_control("open-log"),
-            ID_SETTINGS => super::open_settings(),
+            ID_WEB => run_control("open-web"),
+            ID_RESYNC => run_control("resync"),
+            ID_RETRY => run_control("retry-skipped"),
             ID_RESTART => run_control("restart"),
             ID_EXIT => {
                 DestroyWindow(state.hwnd);
@@ -715,7 +887,7 @@ mod windows_tray {
                         let command = show_menu(state);
                         handle_menu(state, command);
                     } else if event == WM_LBUTTONUP {
-                        run_control("open-folder");
+                        open_panel(None);
                     }
                 }
                 0
@@ -783,11 +955,8 @@ mod windows_tray {
             state.hwnd = hwnd;
             state.icon = load_icon(icon_file(&state.state));
             state.icon_state = state.state.clone();
-            let nid = base_nid(
-                hwnd,
-                state.icon,
-                &format!("Яндекс.Диск — {}", state_text(&state.state)),
-            );
+            let startup_tip = tooltip(&state);
+            let nid = base_nid(hwnd, state.icon, &startup_tip);
             Shell_NotifyIconW(NIM_ADD, &nid);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
             SetTimer(hwnd, 1, 2000, None);
