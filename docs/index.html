@@ -4,10 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>yandex-rclone — Яндекс.Диск через rclone на Linux, Windows и macOS</title>
-  <meta name="description" content="Неофициальный клиент Яндекс.Диска через rclone: выборочная двусторонняя синхронизация папок, трей и KDE-плазмоид, мастер установки, публичные ссылки и автозапуск.">
+  <meta name="description" content="Неофициальный клиент Яндекс.Диска через rclone: выборочная двусторонняя синхронизация папок, трей и панель управления на Windows, KDE-плазмоид на Linux, мастер установки, автообновления, публичные ссылки и автозапуск.">
   <meta property="og:type" content="website">
   <meta property="og:title" content="yandex-rclone — Яндекс.Диск через rclone">
-  <meta property="og:description" content="Двусторонняя синхронизация папок через rclone bisync, трей, KDE-плазмоид, мастер установки и публичные ссылки.">
+  <meta property="og:description" content="Двусторонняя синхронизация папок через rclone bisync, трей и панель управления на Windows, KDE-плазмоид, мастер установки, автообновления и публичные ссылки.">
   <meta property="og:url" content="https://wellpopoff.github.io/yandex-rclone/">
   <link rel="icon" href="images/logo.svg" type="image/svg+xml">
   <style>
@@ -306,6 +306,7 @@
     }
 
     .note strong { color: var(--text); }
+    .note + .note { margin-top: 14px; }
 
     .docs-links {
       display: grid;
@@ -391,15 +392,16 @@
         <h1><span class="name">yandex-rclone</span> — Яндекс.Диск через rclone</h1>
         <p class="lead">
           Неофициальный клиент Яндекс.Диска для Linux, Windows и macOS: выборочная
-          двусторонняя синхронизация папок через <code>rclone bisync</code>, индикатор
-          в трее и на панели KDE, мастер установки, публичные ссылки и пункт
-          контекстного меню.
+          двусторонняя синхронизация папок через <code>rclone bisync</code>, трей и
+          панель управления на Windows, трей и KDE-плазмоид на Linux, мастер
+          установки, автообновления, публичные ссылки и пункт контекстного меню.
         </p>
         <div class="actions">
-          <a class="btn primary" href="https://github.com/wellpopoff/yandex-rclone/releases/latest">Скачать для Linux</a>
-          <a class="btn" href="#docs">Инструкции по сборке</a>
+          <a class="btn primary" href="https://github.com/wellpopoff/yandex-rclone/releases/download/v2.1.3/YandexDiskRclone-Setup-2.1.3.exe">Скачать для Windows</a>
+          <a class="btn" href="https://github.com/wellpopoff/yandex-rclone/releases/download/v2.1.3/yandex-rclone-install-rust-2.1.3.run">Скачать для Linux</a>
+          <a class="btn" href="#docs">Документация</a>
         </div>
-        <p class="hint">Версия 2.0.12 · установщик для Linux (Rust) · Windows и macOS — сборка из исходников · <a href="https://github.com/wellpopoff/yandex-rclone/releases">все релизы</a></p>
+        <p class="hint">Версия 2.1.3 · Windows Setup (Rust) и Linux <code>.run</code> (Rust) · macOS — сборка из исходников · <a href="https://github.com/wellpopoff/yandex-rclone/releases">все релизы и SHA256SUMS</a></p>
       </div>
     </section>
 
@@ -407,7 +409,7 @@
       <div class="wrap">
         <div class="section-head">
           <h2>Возможности</h2>
-          <p>Выборочная синхронизация с Яндекс.Диском, которая живёт в трее и на панели KDE.</p>
+          <p>Выборочная синхронизация с Яндекс.Диском: трей и панель управления на Windows, трей и KDE-плазмоид на Linux, menu bar на macOS.</p>
         </div>
         <div class="cards">
           <article class="card">
@@ -428,15 +430,36 @@
           <article class="card">
             <h3>Дерево папок облака</h3>
             <p>
-              Трёхсостоятельные чекбоксы, ленивая загрузка и поиск по папкам облака.
+              Трёхсостоятельные чекбоксы, поиск и ленивая загрузка: верхний уровень
+              облака загружается сразу, вложенные папки — по «+» и кэшируются.
             </p>
           </article>
           <article class="card">
-            <h3>Трей и KDE Plasma</h3>
+            <h3>Трей и панель управления (Windows)</h3>
             <p>
-              Индикатор в трее для Linux (SNI/AppIndicator), Windows
-              (<code>pystray</code> / Win32) и macOS (menu bar), а также виджет
-              KDE Plasma 6.
+              Нативный трей и окно-панель вместо KDE-плазмоида: статус, папки,
+              конфликты, пропущенные файлы, обновления и настройки.
+            </p>
+          </article>
+          <article class="card">
+            <h3>Нежно-зелёное оформление</h3>
+            <p>
+              Панель, настройки и мастер установки в шалфейно-мятной гамме:
+              светлая/тёмная тема, автоопределение Windows и переключатель в шапке.
+            </p>
+          </article>
+          <article class="card">
+            <h3>Автообновления</h3>
+            <p>
+              Проверка GitHub Releases, контроль SHA-256, тихая установка нового
+              Setup и перезапуск синхронизации с треем.
+            </p>
+          </article>
+          <article class="card">
+            <h3>KDE Plasma и macOS</h3>
+            <p>
+              Виджет KDE Plasma 6 и индикатор трея (SNI/AppIndicator) для Linux,
+              menu bar для macOS.
             </p>
           </article>
           <article class="card">
@@ -456,17 +479,11 @@
             </p>
           </article>
           <article class="card">
-            <h3>Публичные ссылки</h3>
+            <h3>Публичные ссылки и автозапуск</h3>
             <p>
-              Пункт контекстного меню Dolphin и проводника Windows для получения
-              публичной ссылки на файл.
-            </p>
-          </article>
-          <article class="card">
-            <h3>Автозапуск и Rust-порт</h3>
-            <p>
-              Автозапуск: systemd (Linux), LaunchAgent (macOS), реестр Run (Windows).
-              Rust-порт демона и CLI совместим с Python-версией по
+              Публичные ссылки из контекстного меню (Dolphin / проводник Windows),
+              автозапуск: systemd (Linux), LaunchAgent (macOS), реестр Run (Windows).
+              Rust-порт совместим с Python-версией по
               <code>config.json</code>/<code>status.json</code>.
             </p>
           </article>
@@ -484,18 +501,18 @@
           <div class="panel">
             <h3>Первые шаги</h3>
             <ol class="steps">
-              <li>На Linux скачайте установщик <code>yandex-rclone-install-rust-&lt;версия&gt;.run</code> из релизов или соберите проект: <code>bash scripts/build-linux.sh</code>.</li>
-              <li>Запустите установщик: <code>sh yandex-rclone-install-rust-&lt;версия&gt;.run</code>.</li>
-              <li>Пройдите мастер настройки и выберите папки для синхронизации.</li>
-              <li>Управляйте синхронизацией из трея, виджета KDE Plasma или командой <code>control status --brief</code>.</li>
+              <li><strong>Windows:</strong> скачайте <code>YandexDiskRclone-Setup-2.1.3.exe</code> из релизов и запустите — установка per-user, без прав администратора.</li>
+              <li><strong>Linux:</strong> скачайте <code>yandex-rclone-install-rust-2.1.3.run</code> и запустите <code>sh yandex-rclone-install-rust-2.1.3.run</code>, либо соберите проект <code>bash scripts/build-linux.sh</code>.</li>
+              <li>Пройдите мастер: подключение аккаунта и выбор папок (верхний уровень загружается сразу, вложенные — по «+»).</li>
+              <li>Управляйте синхронизацией из трея/панели (Windows), виджета KDE Plasma (Linux) или командой <code>control status --brief</code>.</li>
             </ol>
           </div>
           <div class="panel">
             <h3>Сборка из исходников</h3>
             <table>
               <tbody>
-                <tr><td><code>scripts/build-linux.sh</code></td><td>сборка для Linux</td></tr>
-                <tr><td><code>scripts\build-windows.ps1</code></td><td>сборка для Windows (PowerShell)</td></tr>
+                <tr><td><code>scripts/build-linux.sh</code></td><td>сборка для Linux (Python/Qt и Rust-установщик)</td></tr>
+                <tr><td><code>scripts\build-windows.ps1</code></td><td>Windows: Rust-трей, панель, мастер и Setup (нужен Inno Setup 6)</td></tr>
                 <tr><td><code>scripts/build-mac.sh</code></td><td>сборка для macOS; <code>--rust</code> — Rust-вариант</td></tr>
                 <tr><td><code>scripts/build-rust.sh</code></td><td>только Rust-компоненты</td></tr>
                 <tr><td><code>scripts/check.sh</code></td><td>проверка Python/shell и <code>cargo check --workspace</code></td></tr>
@@ -510,36 +527,47 @@
       <div class="wrap">
         <div class="section-head">
           <h2>Установка</h2>
-          <p>Готовый установщик для Linux или сборка из исходников для всех платформ.</p>
+          <p>Готовые установщики для Windows и Linux (Rust) или сборка из исходников для всех платформ.</p>
         </div>
         <div class="download-grid">
           <article class="download-card">
-            <h3>Установщик для Linux (Rust)</h3>
-            <p><code>yandex-rclone-install-rust-&lt;версия&gt;.run</code></p>
+            <h3>Установщик для Windows (Rust)</h3>
+            <p><code>YandexDiskRclone-Setup-2.1.3.exe</code></p>
             <p>
-              Готовый установщик Rust-версии для Linux. Запуск:
-              <code>sh yandex-rclone-install-rust-&lt;версия&gt;.run</code>.
+              Мастер подключит аккаунт, поможет выбрать папки и настроит трей с
+              панелью управления. Установка per-user, без прав администратора;
+              доступны автообновления.
             </p>
             <div class="spacer"></div>
-            <a class="btn primary" href="https://github.com/wellpopoff/yandex-rclone/releases/latest">Скачать с GitHub Releases</a>
+            <a class="btn primary" href="https://github.com/wellpopoff/yandex-rclone/releases/download/v2.1.3/YandexDiskRclone-Setup-2.1.3.exe">Скачать Setup 2.1.3</a>
           </article>
           <article class="download-card">
-            <h3>Windows и macOS</h3>
-            <p><code>docs/WINDOWS-BUILD.md · docs/MAC-BUILD.md</code></p>
+            <h3>Установщик для Linux (Rust)</h3>
+            <p><code>yandex-rclone-install-rust-2.1.3.run</code></p>
             <p>
-              Сборка из исходников: Python/Qt-версия и Rust-порт. Пошаговые инструкции
-              для каждой платформы — в документации репозитория.
+              Готовый установщик Rust-версии для Linux. Запуск:
+              <code>sh yandex-rclone-install-rust-2.1.3.run</code>.
             </p>
             <div class="spacer"></div>
-            <a class="btn" href="#docs">Документация по сборке</a>
+            <a class="btn primary" href="https://github.com/wellpopoff/yandex-rclone/releases/download/v2.1.3/yandex-rclone-install-rust-2.1.3.run">Скачать .run 2.1.3</a>
           </article>
         </div>
+        <p class="note">
+          <strong>Что нового в 2.1.3:</strong> шаг «Папки» в мастере загружает верхний
+          уровень облака сразу, а вложенные папки — по «+» (без зависаний); убраны
+          лишние окна консоли; панель, настройки и мастер переведены на нежно-зелёную
+          тему (светлая/тёмная/авто). Контрольные суммы — в <code>SHA256SUMS</code> на
+          странице релиза. Для macOS готового установщика нет — сборка из исходников по
+          <a href="https://github.com/wellpopoff/yandex-rclone/blob/main/docs/MAC-BUILD.md">docs/MAC-BUILD.md</a>
+          и
+          <a href="https://github.com/wellpopoff/yandex-rclone/blob/main/docs/RUST-MACOS-BUILD.md">docs/RUST-MACOS-BUILD.md</a>.
+        </p>
         <p class="note">
           <strong>Проект не связан с ООО «Яндекс».</strong> <code>rclone</code> не входит
           в репозиторий — сборка скачивает его с rclone.org или его кладут рядом с
           бинарниками. Python-версии на Linux нужны Python 3.10+, PyQt6, rclone и
           systemd; Rust-вариант на Windows самодостаточен: <code>rclone.exe</code>
-          упакован, exe собраны со статическим CRT.
+          упакован в установщик, exe собраны со статическим CRT, достаточно Windows 10/11.
         </p>
       </div>
     </section>
