@@ -17,6 +17,8 @@ use yandex_rclone_core::platform;
 use yandex_rclone_core::skip;
 use yandex_rclone_core::status::Status;
 
+mod update;
+
 const SERVICE: &str = "yandex-rclone-sync.service";
 const PLASMOID: &str = "org.yandex.rclone";
 
@@ -61,6 +63,10 @@ fn dispatch(args: &[String]) -> Value {
         "resync" => cmd_resync(),
         "retry-skipped" => cmd_retry_skipped(),
         "clear-conflicts" => cmd_clear_conflicts(),
+        "check-update" => update::cmd_check_update(&args[1..]),
+        "update-status" => update::cmd_update_status(),
+        "update" => update::cmd_update(&args[1..]),
+        "update-worker" => update::cmd_update_worker(&args[1..]),
         "open-conflict" => cmd_open_conflict(
             args.get(1).map(String::as_str).unwrap_or(""),
             args.get(2).map(String::as_str).unwrap_or(""),
@@ -141,6 +147,7 @@ fn cmd_status(brief: bool) -> Result<Value> {
     let resolve = cfg.conflict_resolve.clone();
     let loser = cfg.conflict_loser.clone();
     let notify = cfg.notify.clone();
+    let (update_available, update_latest) = update::status_flags();
 
     Ok(json!({
         "ok": true,
@@ -172,6 +179,8 @@ fn cmd_status(brief: bool) -> Result<Value> {
         "conflictResolve": resolve,
         "conflictLoser": loser,
         "notify": notify,
+        "updateAvailable": update_available,
+        "updateLatest": update_latest,
         "rclone": rclone_version().unwrap_or_default(),
         "configPath": paths::config_path().to_string_lossy().to_string(),
         "logPath": paths::log_path().to_string_lossy().to_string(),

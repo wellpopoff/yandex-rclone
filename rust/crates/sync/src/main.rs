@@ -104,6 +104,7 @@ fn run(args: Args) -> Result<()> {
     let mut last_full: Option<Instant> = None;
     let mut last_cycle_end: Instant;
     let mut wake = Wake::Full;
+    let mut next_update_check = Instant::now() + Duration::from_secs(5);
     while !stop.load(Ordering::Relaxed) {
         let cfg = Config::load(&paths::config_path());
         status.set("interval", json!(cfg.interval_seconds));
@@ -138,6 +139,14 @@ fn run(args: Args) -> Result<()> {
             }
         } else {
             hash_warned = false;
+        }
+
+        // Ежедневная фоновая проверка обновлений (без автoустановки):
+        // control сам проверит, прошли ли сутки с прошлого запроса.
+        if cfg.update_auto_check && Instant::now() >= next_update_check {
+            next_update_check = Instant::now() + Duration::from_secs(6 * 3600);
+            let control = platform::app_path("yandex-rclone-control");
+            platform::spawn_detached(&control, &["check-update", "--if-due", "--auto"]);
         }
 
         if last_quota.elapsed() >= Duration::from_secs(900) {

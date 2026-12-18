@@ -19,7 +19,7 @@ use yandex_rclone_core::platform;
 const REMOTE: &str = "yandex";
 const PLASMOID_ID: &str = "org.yandex.rclone";
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Args {
     stage: String,
     payload: String,
@@ -148,7 +148,8 @@ fn run(args: &Args) -> Result<()> {
     match args.stage.as_str() {
         "check" => stage_check(args, &workdir, &prefix),
         "folders" => stage_folders(args),
-        "install" => stage_install(args, &workdir, &prefix, &version),
+        "install" => stage_install(args, &workdir, &prefix, &version, false),
+        "update" => stage_install(args, &workdir, &prefix, &version, true),
         "uninstall" => stage_uninstall(args, &prefix),
         other => Err(anyhow!("неизвестный этап: {other}")),
     }
@@ -791,7 +792,60 @@ impl Paths {
 
 // ---------- install ----------
 
-fn stage_install(args: &Args, workdir: &Path, prefix: &str, version: &str) -> Result<()> {
+fn stage_install(
+    args_in: &Args,
+    workdir: &Path,
+    prefix: &str,
+    version: &str,
+    preserve_config: bool,
+) -> Result<()> {
+    let p = Paths::new(prefix);
+    // Режим обновления: берём локальный корень/папки/интеграции из текущего
+    // config.json, а сам config.json не перезаписываем.
+    let existing_cfg = if preserve_config {
+        let value = read_json(&p.config.join("config.json"));
+        if value.is_object() {
+            Some(value)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let preserve = preserve_config && existing_cfg.is_some();
+    let mut effective = args_in.clone();
+    if let Some(cfg) = &existing_cfg {
+        if let Some(value) = cfg.get("localRoot").and_then(Value::as_str) {
+            effective.local_root = value.to_string();
+        }
+        if let Some(value) = cfg.get("requireMount").and_then(Value::as_str) {
+            effective.mount_point = value.to_string();
+        }
+        if let Some(items) = cfg.get("folders").and_then(Value::as_array) {
+            effective.folders = items
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(",");
+        }
+        if let Some(integration) = cfg.get("integration") {
+            if let Some(value) = integration.get("autostart").and_then(Value::as_str) {
+                effective.autostart = value.to_string();
+            }
+            if let Some(value) = integration.get("panelWidget").and_then(Value::as_str) {
+                effective.panel_widget = value.to_string();
+            }
+            if let Some(value) = integration.get("dolphin").and_then(Value::as_str) {
+                effective.dolphin = value.to_string();
+            }
+            if let Some(value) = integration.get("desktopShortcut").and_then(Value::as_bool) {
+                effective.desktop_shortcut = value;
+            }
+        }
+        effective.skip_oauth = true;
+    }
+    let args = &effective;
+
     if args.local_root.is_empty() {
         return Err(anyhow!("не выбрана локальная папка"));
     }
@@ -807,7 +861,6 @@ fn stage_install(args: &Args, workdir: &Path, prefix: &str, version: &str) -> Re
         return Err(anyhow!("доступ к Яндекс.Диску не настроен"));
     }
 
-    let p = Paths::new(prefix);
     step(args, "Установка файлов");
     // Перед заменой exe гасим запущенные sync/трей: на Windows занятый файл
     // нельзя перезаписать (os error 32). В конце установки они стартуют снова.
@@ -911,7 +964,15 @@ fn stage_install(args: &Args, workdir: &Path, prefix: &str, version: &str) -> Re
     write_unit(args, workdir, &p)?;
     write_servicemenu(args, workdir, &p)?;
     write_desktop(args, workdir, &p, version)?;
-    write_config(args, &p, &local_root, &folders, version)?;
+    if preserve {
+        // config.json при обновлении сохраняется байт-в-байт: путь к файлу,
+        // папки, интервал, конфликты, excludes и интеграции не меняются.
+        if !p.config.join("config.json").exists() {
+            write_config(args, &p, &local_root, &folders, version)?;
+        }
+    } else {
+        write_config(args, &p, &local_root, &folders, version)?;
+    }
     prune_config_backups(&p.config, 3);
 
     let installed = json!({
@@ -1050,6 +1111,7 @@ fn write_config(
         ("watch", json!(true)),
         ("watchDebounceMs", json!(3000)),
         ("watchCooldownSeconds", json!(120)),
+        ("updateAutoCheck", json!(true)),
         ("createEmptyDirs", json!(true)),
         ("deleteEmptyFolders", json!(false)),
         ("skipAfterFailures", json!(3)),

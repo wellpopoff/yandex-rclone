@@ -143,3 +143,26 @@ pub fn cloud_cache() -> PathBuf {
 pub fn lock_path() -> PathBuf {
     state_dir().join(".lock")
 }
+
+/// Состояние проверки/установки обновлений.
+pub fn update_state() -> PathBuf {
+    state_dir().join("update.json")
+}
+
+pub fn update_lock() -> PathBuf {
+    state_dir().join(".update.lock")
+}
+
+/// Каталог для скачанных установщиков обновлений.
+pub fn update_cache_dir() -> PathBuf {
+    if cfg!(windows) {
+        return state_dir().join("updates");
+    }
+    if cfg!(target_os = "macos") {
+        return home().join("Library/Caches/yandex-rclone/updates");
+    }
+    env_path("XDG_CACHE_HOME")
+        .unwrap_or_else(|| home().join(".cache"))
+        .join("yandex-rclone")
+        .join("updates")
+}

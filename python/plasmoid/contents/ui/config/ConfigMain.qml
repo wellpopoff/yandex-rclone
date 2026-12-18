@@ -27,6 +27,8 @@ KCM.SimpleKCM {
     property bool foldersLoading: false
     property string foldersError: ""
     property string configError: ""
+    property bool updateChecking: false
+    property string updateStatusText: ""
     property var cloudFolders: []
     property var pendingDeletes: []
     property string pendingUncheck: ""
@@ -68,6 +70,7 @@ KCM.SimpleKCM {
     readonly property string linkMenuStatusCmd: shellQuote(toolPath) + " link-menu status"
     readonly property string cloudFoldersCmd: shellQuote(toolPath) + " cloud-folders"
     readonly property string refreshFoldersCmd: shellQuote(toolPath) + " refresh-folders"
+    readonly property string updateCheckCmd: shellQuote(toolPath) + " check-update --force"
 
     // ---------- служебное ----------
 
@@ -109,6 +112,15 @@ KCM.SimpleKCM {
         executable.connectSource(root.getConfigCmd);
         executable.connectSource(root.linkMenuStatusCmd);
         executable.connectSource(root.cloudFoldersCmd);
+    }
+
+    function checkUpdates() {
+        if (root.updateChecking) {
+            return;
+        }
+        root.updateChecking = true;
+        root.updateStatusText = "Проверка обновлений…";
+        executable.connectSource(root.updateCheckCmd);
     }
 
     function applyConfig(text) {
@@ -164,6 +176,7 @@ KCM.SimpleKCM {
 
         var excludes = Array.isArray(cfg.excludes) ? cfg.excludes : [];
         excludesArea.text = excludes.join("\n");
+        updateAutoCheckCheck.checked = cfg.updateAutoCheck !== false;
 
         var notify = cfg.notify || {};
         notifyDone.checked = notify.done !== false;
@@ -215,6 +228,7 @@ KCM.SimpleKCM {
             stallMinutes: Math.round(stallSpin.value),
             remote: remoteField.text.trim() || "yandex",
             remoteRoot: remoteRootField.text.trim(),
+            updateAutoCheck: updateAutoCheckCheck.checked,
             excludes: excludesArea.text.split("\n").map(function (line) {
                 return line.trim();
             }).filter(function (line) {
@@ -783,6 +797,34 @@ KCM.SimpleKCM {
                     onToggled: root.markDirty()
                 }
 
+                QQC2.CheckBox {
+                    id: updateAutoCheckCheck
+                    text: "Проверять обновления раз в сутки"
+                    Kirigami.FormData.label: ""
+                    onToggled: root.markDirty()
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: Kirigami.Units.smallSpacing
+
+                    QQC2.Button {
+                        Layout.fillWidth: true
+                        text: root.updateChecking ? "Проверяю…" : "Проверить обновления"
+                        icon.name: "system-software-update"
+                        enabled: !root.updateChecking
+                        onClicked: root.checkUpdates()
+                    }
+                }
+
+                QQC2.Label {
+                    Layout.fillWidth: true
+                    visible: root.updateStatusText !== ""
+                    text: root.updateStatusText
+                    wrapMode: Text.Wrap
+                    opacity: 0.85
+                }
+
                 QQC2.Button {
                     Layout.fillWidth: true
                     text: "Перезапустить службу"
@@ -904,6 +946,25 @@ KCM.SimpleKCM {
         onNewData: function (source, data) {
             if (source === root.getConfigCmd) {
                 root.applyConfig(data.stdout || "");
+            } else if (source === root.updateCheckCmd) {
+                root.updateChecking = false;
+                try {
+                    var upd = JSON.parse(data.stdout || "");
+                    if (upd && upd.ok) {
+                        if (upd.available && upd.latest) {
+                            root.updateStatusText = "Доступна версия " + upd.latest
+                                + " — установите из попапа виджета (кнопка «Скачать и установить»).";
+                        } else {
+                            root.updateStatusText = "Установлена последняя версия"
+                                + (upd.current ? " (" + upd.current + ")" : "") + ".";
+                        }
+                    } else {
+                        root.updateStatusText = "Не удалось проверить обновления: "
+                            + ((upd && upd.error) ? upd.error : "неизвестная ошибка");
+                    }
+                } catch (error) {
+                    root.updateStatusText = "Не удалось проверить обновления: " + String(error);
+                }
             } else if (source === root.linkMenuStatusCmd) {
                 try {
                     var menu = JSON.parse(data.stdout || "");

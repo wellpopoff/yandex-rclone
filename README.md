@@ -22,6 +22,8 @@ KDE, мастер установки, публичные ссылки и пун�
 - `deleteEmptyFolders`, watchdog (`maxRunMinutes`/`stallMinutes`);
 - публичные ссылки из контекстного меню (Dolphin / проводник Windows);
 - автозапуск: systemd (Linux), LaunchAgent (macOS), реестр `Run` (Windows);
+- проверка и установка обновлений из GitHub Releases (кнопка в плазмоиде,
+  ежедневная автопроверка с уведомлением, проверка SHA-256, сохранение настроек);
 - Rust-порт демона и CLI с совместимыми `config.json`/`status.json`.
 
 ## Состав репозитория

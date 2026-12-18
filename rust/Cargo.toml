@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/core", "crates/control", "crates/installer", "crates/installer-gui", "crates/link", "crates/setup", "crates/sync", "crates/tray"]
 
 [workspace.package]
-version = "2.0.13"
+version = "2.0.14"
 edition = "2021"
 license = "GPL-2.0-or-later"
 
@@ -15,5 +15,6 @@ clap = { version = "4", features = ["derive"] }
 chrono = { version = "0.4", features = ["clock"] }
 fs2 = "0.4"
 signal-hook = "0.3"
+sha2 = "0.10"
 notify = "8"
 winreg = "0.55"

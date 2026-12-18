@@ -49,6 +49,7 @@ pub struct Config {
     pub watch: bool,
     pub watch_debounce_ms: i64,
     pub watch_cooldown_seconds: i64,
+    pub update_auto_check: bool,
     pub create_empty_dirs: bool,
     pub delete_empty_folders: bool,
     pub skip_after_failures: i64,
@@ -85,6 +86,7 @@ impl Default for Config {
             watch: true,
             watch_debounce_ms: 3000,
             watch_cooldown_seconds: 120,
+            update_auto_check: true,
             create_empty_dirs: true,
             delete_empty_folders: false,
             skip_after_failures: 3,
@@ -212,6 +214,7 @@ mod tests {
         assert_eq!(value["watch"], true);
         assert_eq!(value["watchDebounceMs"], 3000);
         assert_eq!(value["watchCooldownSeconds"], 120);
+        assert_eq!(value["updateAutoCheck"], true);
         assert_eq!(value["trackRenamesStrategy"], "modtime");
         assert_eq!(value["transfers"], 2);
         assert_eq!(value["checkers"], 2);

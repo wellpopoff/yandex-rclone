@@ -23,6 +23,13 @@ PlasmoidItem {
     property var pendingConflict: null
     property bool statusRunning: false
     property string actionError: ""
+    property var updateState: ({})
+    property bool updateChecking: false
+    property bool updateStarting: false
+    property string updateError: ""
+
+    readonly property bool updateBusy: ["starting", "downloading", "verifying", "installing"]
+        .indexOf(updateState.status || "") >= 0
 
     readonly property string toolPath: {
         var url = Qt.resolvedUrl("../tools/yandex-rclone-control").toString();
@@ -38,6 +45,9 @@ PlasmoidItem {
     readonly property string statusCmd: shellQuote(toolPath) + " status --brief"
     readonly property string refreshFoldersCmd: shellQuote(toolPath) + " refresh-folders"
     readonly property string cloudFoldersCmd: shellQuote(toolPath) + " cloud-folders"
+    readonly property string updateStatusCmd: shellQuote(toolPath) + " update-status"
+    readonly property string updateCheckCmd: shellQuote(toolPath) + " check-update --force"
+    readonly property string updateStartCmd: shellQuote(toolPath) + " update --yes"
 
     readonly property url iconUrl: {
         var file = "yd-idle.svg";
@@ -156,6 +166,51 @@ PlasmoidItem {
             }
         } catch (error) {
             console.log("yandex-rclone: не удалось разобрать статус:", error, text);
+        }
+    }
+
+    // ---------- обновления ----------
+
+    function refreshUpdateStatus() {
+        executable.connectSource(updateStatusCmd);
+    }
+
+    function checkUpdates() {
+        if (root.updateChecking) {
+            return;
+        }
+        root.updateChecking = true;
+        root.updateError = "";
+        executable.connectSource(updateCheckCmd);
+    }
+
+    function startUpdate() {
+        if (root.updateStarting || root.updateBusy) {
+            return;
+        }
+        root.updateStarting = true;
+        root.updateError = "";
+        executable.connectSource(updateStartCmd);
+    }
+
+    function applyUpdateState(text) {
+        try {
+            var parsed = JSON.parse(text || "");
+            if (parsed && typeof parsed === "object") {
+                root.updateState = parsed;
+                if (parsed.ok === false && parsed.error) {
+                    root.updateError = String(parsed.error);
+                } else if (parsed.ok === true) {
+                    root.updateError = "";
+                }
+            }
+        } catch (error) {
+            console.log("yandex-rclone: update-state:", error, text);
+        }
+        if (root.updateBusy) {
+            updatePollTimer.restart();
+        } else {
+            updatePollTimer.stop();
         }
     }
 
@@ -538,6 +593,18 @@ PlasmoidItem {
             accent: root.stateAccent
             opacity: compact.containsMouse ? 0.8 : 1.0
         }
+
+        Rectangle {
+            visible: root.updateState.available === true || root.status.updateAvailable === true
+            width: Math.max(6, Kirigami.Units.smallSpacing)
+            height: width
+            radius: width / 2
+            color: Kirigami.Theme.highlightColor
+            border.color: Kirigami.Theme.backgroundColor
+            border.width: 1
+            anchors.right: parent.right
+            anchors.top: parent.top
+        }
     }
 
     // ---------- полное представление (попап) ----------
@@ -834,6 +901,75 @@ PlasmoidItem {
                                         text: "Повторить"
                                         onClicked: root.retrySkipped()
                                     }
+                                }
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: Kirigami.Units.smallSpacing
+
+                                    PlasmaComponents3.Label {
+                                        Layout.fillWidth: true
+                                        wrapMode: Text.Wrap
+                                        text: {
+                                            if (root.updateState.status === "starting") {
+                                                return "Запуск обновления…";
+                                            }
+                                            if (root.updateState.status === "downloading") {
+                                                return "Скачивание обновления…";
+                                            }
+                                            if (root.updateState.status === "verifying") {
+                                                return "Проверка обновления…";
+                                            }
+                                            if (root.updateState.status === "installing") {
+                                                return "Установка обновления…";
+                                            }
+                                            if (root.updateChecking) {
+                                                return "Проверка обновлений…";
+                                            }
+                                            if (root.updateState.available === true) {
+                                                return "Доступно обновление " + (root.updateState.latest || "");
+                                            }
+                                            if (root.updateState.current) {
+                                                return "Версия " + root.updateState.current + " — последняя";
+                                            }
+                                            return "Проверить наличие обновлений";
+                                        }
+                                        color: root.updateState.available === true
+                                            ? Kirigami.Theme.highlightColor
+                                            : Kirigami.Theme.textColor
+                                    }
+
+                                    PlasmaComponents3.Button {
+                                        text: root.updateChecking ? "Проверяю…" : "Проверить"
+                                        icon.name: "view-refresh"
+                                        enabled: !root.updateBusy && !root.updateChecking
+                                            && !root.updateStarting
+                                        onClicked: root.checkUpdates()
+                                    }
+                                }
+
+                                PlasmaComponents3.Button {
+                                    Layout.fillWidth: true
+                                    visible: root.updateState.available === true && !root.updateBusy
+                                    text: "Скачать и установить " + (root.updateState.latest || "")
+                                    icon.name: "system-software-update"
+                                    enabled: !root.updateStarting
+                                    onClicked: updateDialog.open()
+                                }
+
+                                PlasmaComponents3.Label {
+                                    Layout.fillWidth: true
+                                    visible: root.updateError !== ""
+                                        || root.updateState.status === "done"
+                                        || root.updateState.status === "error"
+                                    text: root.updateError !== ""
+                                        ? root.updateError
+                                        : (root.updateState.message || "")
+                                    color: (root.updateError !== "" || root.updateState.status === "error")
+                                        ? Kirigami.Theme.negativeTextColor
+                                        : Kirigami.Theme.textColor
+                                    opacity: 0.85
+                                    wrapMode: Text.Wrap
                                 }
 
                                 RowLayout {
@@ -1246,6 +1382,14 @@ PlasmoidItem {
         }
     }
 
+    Kirigami.PromptDialog {
+        id: updateDialog
+        title: "Установить обновление " + (root.updateState.latest || "") + "?"
+        subtitle: "Настройки и состояние синхронизации сохранятся. Текущий проход синхронизации кратко прервётся. После установки перезапустите панель или виджет, чтобы применить новый интерфейс."
+        standardButtons: Kirigami.Dialog.Ok | Kirigami.Dialog.Cancel
+        onAccepted: root.startUpdate()
+    }
+
     // ---------- источники данных ----------
 
     P5Support.DataSource {
@@ -1258,6 +1402,26 @@ PlasmoidItem {
                 root.statusRunning = false;
                 statusGuard.stop();
                 root.applyStatus(data.stdout || "");
+            } else if (source === root.updateStatusCmd) {
+                root.applyUpdateState(data.stdout || "");
+            } else if (source === root.updateCheckCmd) {
+                root.updateChecking = false;
+                root.applyUpdateState(data.stdout || "");
+            } else if (source === root.updateStartCmd) {
+                root.updateStarting = false;
+                try {
+                    var started = JSON.parse(data.stdout || "");
+                    if (started && started.ok) {
+                        root.updateError = "";
+                        root.refreshUpdateStatus();
+                        updatePollTimer.restart();
+                    } else {
+                        root.updateError = String((started && started.error)
+                            || "Не удалось запустить обновление");
+                    }
+                } catch (error) {
+                    root.updateError = String(error);
+                }
             } else if (source === root.cloudFoldersCmd) {
                 root.foldersLoading = false;
                 try {
@@ -1351,6 +1515,20 @@ PlasmoidItem {
     }
 
     Timer {
+        id: updatePollTimer
+        interval: 2000
+        running: false
+        repeat: true
+        onTriggered: {
+            if (root.updateBusy || root.updateStarting) {
+                root.refreshUpdateStatus();
+            } else {
+                stop();
+            }
+        }
+    }
+
+    Timer {
         id: refreshTimer
         interval: 2000
         running: true
@@ -1410,5 +1588,8 @@ PlasmoidItem {
         }
     }
 
-    Component.onCompleted: root.refreshStatus()
+    Component.onCompleted: {
+        root.refreshStatus();
+        root.refreshUpdateStatus();
+    }
 }

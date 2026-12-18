@@ -63,6 +63,7 @@ pub struct SettingsForm {
     pub watch: bool,
     pub watch_debounce_ms: i64,
     pub watch_cooldown_seconds: i64,
+    pub update_auto_check: bool,
     pub create_empty_dirs: bool,
     pub delete_empty_folders: bool,
     pub local_root: String,
@@ -108,6 +109,7 @@ impl Default for SettingsForm {
             watch: true,
             watch_debounce_ms: 3000,
             watch_cooldown_seconds: 120,
+            update_auto_check: true,
             create_empty_dirs: true,
             delete_empty_folders: false,
             local_root: String::new(),
@@ -195,6 +197,7 @@ impl SettingsForm {
             watch: as_bool(cfg, "watch", true),
             watch_debounce_ms: as_i64(cfg, "watchDebounceMs", 3000),
             watch_cooldown_seconds: as_i64(cfg, "watchCooldownSeconds", 120),
+            update_auto_check: as_bool(cfg, "updateAutoCheck", true),
             create_empty_dirs: as_bool(cfg, "createEmptyDirs", true),
             delete_empty_folders: as_bool(cfg, "deleteEmptyFolders", false),
             local_root: as_str(cfg, "localRoot", ""),
@@ -292,6 +295,7 @@ impl SettingsForm {
             "watch": self.watch,
             "watchDebounceMs": self.watch_debounce_ms.clamp(500, 60_000),
             "watchCooldownSeconds": self.watch_cooldown_seconds.clamp(30, 3600),
+            "updateAutoCheck": self.update_auto_check,
             "createEmptyDirs": self.create_empty_dirs,
             "deleteEmptyFolders": self.delete_empty_folders,
             "localRoot": self.local_root.trim(),
@@ -433,6 +437,10 @@ impl SettingsForm {
                 );
             });
         }
+        ui.checkbox(
+            &mut self.update_auto_check,
+            "Проверять обновления раз в сутки",
+        );
         ui.checkbox(&mut self.create_empty_dirs, "Синхронизировать пустые папки");
         ui.checkbox(
             &mut self.delete_empty_folders,
@@ -702,6 +710,7 @@ mod tests {
                 "watch": false,
                 "watchDebounceMs": 5000,
                 "watchCooldownSeconds": 600,
+                "updateAutoCheck": false,
                 "links": {
                     "enabled": false,
                     "copyToClipboard": false,
@@ -725,6 +734,7 @@ mod tests {
         assert!(!form.watch);
         assert_eq!(form.watch_debounce_ms, 5000);
         assert_eq!(form.watch_cooldown_seconds, 600);
+        assert!(!form.update_auto_check);
         assert!(!form.links_enabled);
         assert!(!form.links_copy);
         assert!(!form.links_upload);
@@ -740,6 +750,7 @@ mod tests {
         assert_eq!(patch["watch"], false);
         assert_eq!(patch["watchDebounceMs"], 5000);
         assert_eq!(patch["watchCooldownSeconds"], 600);
+        assert_eq!(patch["updateAutoCheck"], false);
         assert_eq!(patch["links"]["enabled"], false);
         assert_eq!(patch["integration"]["panelWidget"], "off");
         assert_eq!(patch["integration"]["desktopShortcut"], true);

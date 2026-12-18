@@ -92,6 +92,16 @@ installer/
 в `installer/windows/` (`build.ps1`, `.iss`, иконки). Правила — в
 [`../CONTRIBUTING.md`](../CONTRIBUTING.md).
 
+## Обновления
+
+`control check-update` запрашивает GitHub Releases API, сравнивает версию из
+`installed.json` с последним тегом и кэширует результат в `update.json`.
+Ежедневно демон запускает `check-update --if-due --auto` (если включён
+`updateAutoCheck`) и один раз уведомляет о новой версии. Установка идёт только
+по явному подтверждению: `control update --yes` запускает фоновый
+`update-worker`, который скачивает `.run` в кэш, сверяет SHA-256 и версию и
+вызывает установщик `--stage update` (конфиг и состояние не перезаписываются).
+
 ## Rust-порт
 
 `rust/` повторяет Python-контракт: те же `config.json`, `status.json`, `flags/`,

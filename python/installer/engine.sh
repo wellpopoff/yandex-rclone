@@ -55,7 +55,7 @@ LAUNCH_AFTER=0
 ELEVATE=""
 PAYLOAD_SHA=""
 CLEAN_CONFIG=0
-APP_VERSION="2.0.13"
+APP_VERSION="2.0.14"
 
 WORKDIR=""
 BACKEND=""
@@ -215,7 +215,7 @@ while [ $# -gt 0 ]; do
         --autostart)      AUTOSTART="${2:?}"; shift 2 ;;
         --panel-widget)   PANEL_WIDGET="${2:?}"; shift 2 ;;
         --launch-after)   LAUNCH_AFTER=1; shift ;;
-        --version)        cat "${PAYLOAD_DIR:-.}/VERSION" 2>/dev/null || echo "2.0.13"; exit 0 ;;
+        --version)        cat "${PAYLOAD_DIR:-.}/VERSION" 2>/dev/null || echo "2.0.14"; exit 0 ;;
         --non-interactive) NONINTERACTIVE=1; shift ;;
         --skip-deps)      SKIP_DEPS=1; shift ;;
         --skip-rclone)    SKIP_RCLONE=1; shift ;;
