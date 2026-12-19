@@ -37,7 +37,14 @@ impl FileLock {
                 self.file = Some(file);
                 Ok(true)
             }
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(false),
+            // На Windows fs2 возвращает ERROR_LOCK_VIOLATION (33) с
+            // ErrorKind::Uncategorized, а не WouldBlock.
+            Err(err)
+                if err.kind() == io::ErrorKind::WouldBlock
+                    || (cfg!(windows) && err.raw_os_error() == Some(33)) =>
+            {
+                Ok(false)
+            }
             Err(err) => Err(err),
         }
     }

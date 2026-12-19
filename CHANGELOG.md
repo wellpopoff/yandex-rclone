@@ -20,6 +20,14 @@
   (`windows_subsystem = "windows"`); все дочерние процессы из GUI
   (`yandex-rclone-installer`, `yandex-rclone-control`, `rclone`, `curl`,
   установщик обновлений, `taskkill`) запускаются с `CREATE_NO_WINDOW`.
+- **Устранена утечка памяти в окне панели** (`YandexDiskConfigurator.exe --panel`,
+  Windows WER `RADAR_PRE_LEAK_64`): рендерер eframe переведён с OpenGL (`glow`)
+  на `wgpu` (OpenGL-бэкенд на Windows давал ~120 КБ/с утечки при перерисовке), а
+  статус и состояние обновлений панель читает напрямую из `status.json`/
+  `update.json`, без запуска `control` каждые 2 с (это был второй источник утечки
+  ~140 КБ/с и лишние дочерние процессы `control`/`tasklist`/`rclone`). Заодно
+  `FileLock` на Windows корректно распознаёт занятый lock (ошибка 33): панель
+  видит запущенную службу, повторный запуск sync получает понятный отказ.
 
 ### Изменено
 

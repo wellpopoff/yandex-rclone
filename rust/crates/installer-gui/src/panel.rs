@@ -190,6 +190,77 @@ fn u64_value(value: &Value, key: &str) -> Option<u64> {
     value.get(key).and_then(Value::as_u64)
 }
 
+fn read_json_file(path: &std::path::Path) -> Option<Value> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    value.is_object().then_some(value)
+}
+
+fn status_detail_text(state: &str, status: &Value) -> String {
+    match state {
+        "syncing" => {
+            let folder = str_value(status, "folder");
+            let done = u64_value(status, "foldersDone");
+            let total = u64_value(status, "foldersTotal");
+            let progress = match (done, total) {
+                (Some(done), Some(total)) if total > 0 => format!(" ({done}/{total})"),
+                _ => String::new(),
+            };
+            if folder.is_empty() {
+                format!("обход файлов{progress}")
+            } else {
+                format!("обход файлов{progress} · {folder}")
+            }
+        }
+        "error" => {
+            let error = str_value(status, "lastError");
+            if error.is_empty() {
+                "ошибка".to_string()
+            } else {
+                error
+            }
+        }
+        "paused" => "синхронизация приостановлена".to_string(),
+        "stopped" => "служба остановлена".to_string(),
+        "offline" => "нет связи с облаком".to_string(),
+        _ => "ожидание изменений".to_string(),
+    }
+}
+
+fn sync_service_active() -> bool {
+    let mut lock = platform::FileLock::new();
+    matches!(lock.acquire(&paths::lock_path()), Ok(false))
+}
+
+fn read_status_snapshot() -> Option<Value> {
+    let mut status = read_json_file(&paths::status_path())?;
+    let cfg = yandex_rclone_core::config::Config::load(&paths::config_path());
+    let active = sync_service_active();
+    let raw_state = status
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let state = if active {
+        raw_state
+    } else {
+        "stopped".to_string()
+    };
+    let detail = status_detail_text(&state, &status);
+    if let Some(map) = status.as_object_mut() {
+        map.insert("state".to_string(), json!(state));
+        map.insert("active".to_string(), json!(active));
+        map.insert("detail".to_string(), json!(detail));
+        map.insert("folders".to_string(), json!(cfg.folders));
+        map.insert("localRoot".to_string(), json!(cfg.local_root));
+        map.insert("intervalSeconds".to_string(), json!(cfg.interval_seconds));
+        map.insert("conflictResolve".to_string(), json!(cfg.conflict_resolve));
+        map.insert("conflictLoser".to_string(), json!(cfg.conflict_loser));
+        map.insert("notify".to_string(), cfg.notify.clone());
+    }
+    Some(status)
+}
+
 fn fmt_bytes(value: f64) -> String {
     let mut number = value;
     for unit in ["Б", "КБ", "МБ", "ГБ", "ТБ"] {
@@ -280,14 +351,31 @@ impl PanelApp {
             }
         }
 
+        // Статус и обновления читаем напрямую из JSON-файлов, без запуска
+        // `control` каждые 2 секунды: постоянные дочерние процессы и потоки
+        // чтения pipe давали утечку памяти и лишнюю нагрузку.
         let (status_tx, status_rx) = channel();
-        std::thread::spawn(move || loop {
-            let status = control(&["status"]).unwrap_or(Value::Null);
-            let update = control(&["update-status"]).unwrap_or(Value::Null);
-            if status_tx.send(StatusUpdate { status, update }).is_err() {
-                break;
+        std::thread::spawn(move || {
+            let mut last_status = Value::Null;
+            let mut last_update = Value::Null;
+            loop {
+                if let Some(status) = read_status_snapshot() {
+                    last_status = status;
+                }
+                if let Some(update) = read_json_file(&paths::update_state()) {
+                    last_update = update;
+                }
+                if status_tx
+                    .send(StatusUpdate {
+                        status: last_status.clone(),
+                        update: last_update.clone(),
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs(2));
             }
-            std::thread::sleep(Duration::from_secs(2));
         });
 
         let mut cloud_folders: Vec<String> = Vec::new();
@@ -1831,6 +1919,9 @@ pub fn run() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([940.0, 740.0])
             .with_min_inner_size([780.0, 560.0]),
+        // wgpu: на Windows OpenGL/glow-рендерер eframe 0.38 даёт утечку
+        // памяти при периодической перерисовке окна.
+        renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
     eframe::run_native(

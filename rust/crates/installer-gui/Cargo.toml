@@ -13,7 +13,7 @@ yandex-rclone-core = { path = "../core" }
 yandex-rclone-setup = { path = "../setup" }
 anyhow.workspace = true
 serde_json.workspace = true
-eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "clipboard", "wayland", "x11"] }
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "wgpu", "clipboard", "wayland", "x11"] }
 
 [target.'cfg(windows)'.dependencies]
 winreg.workspace = true
