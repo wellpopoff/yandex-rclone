@@ -78,7 +78,8 @@ Rust-бинари собраны со статическим CRT, поэтому
 Готовый DMG — в [GitHub Releases](https://github.com/wellpopoff/yandex-rclone/releases):
 `yandex-rclone-rust-2.1.4.dmg`. Внутри уже есть `rclone v1.76.1` для arm64 и
 установщик; Homebrew и системный `rclone` не нужны. После установки приложение
-доступно в `~/Applications/yandex-rclone.app` (Applications/Launchpad).
+доступно в `~/Applications/yandex-rclone.app` (Applications/Launchpad). Для
+автообновления в релизе также публикуется `yandex-rclone-install-rust-2.1.4.run`.
 
 Сборка из исходников:
 

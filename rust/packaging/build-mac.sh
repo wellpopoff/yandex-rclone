@@ -177,3 +177,26 @@ if command -v hdiutil >/dev/null 2>&1; then
 else
     echo "готово: $OUT"
 fi
+
+# .run для автообновления macOS: control update на macOS ожидает
+# yandex-rclone-install-rust-<версия>.run и запускает его через sh.
+RUN="$OUT/../yandex-rclone-install-rust-$VERSION.run"
+STAGE="$(mktemp -d)"
+ITEMS=(bin templates share VERSION)
+[ -d "$PAYLOAD/doc" ] && ITEMS+=(doc)
+[ -d "$PAYLOAD/licenses" ] && ITEMS+=(licenses)
+[ -f "$PAYLOAD/rclone" ] && ITEMS+=(rclone)
+[ -f "$PAYLOAD/rclone-VERSION.txt" ] && ITEMS+=(rclone-VERSION.txt)
+COPYFILE_DISABLE=1 tar -czf "$STAGE/payload.tar.gz" -C "$PAYLOAD" "${ITEMS[@]}"
+base64 < "$STAGE/payload.tar.gz" > "$STAGE/payload.b64"
+if command -v shasum >/dev/null 2>&1; then
+    PAYLOAD_SHA="$(shasum -a 256 "$STAGE/payload.tar.gz" | awk '{print $1}')"
+else
+    PAYLOAD_SHA="$(sha256sum "$STAGE/payload.tar.gz" | awk '{print $1}')"
+fi
+sed "s/@PAYLOAD_SHA@/$PAYLOAD_SHA/g" "$SRC/loader.sh" > "$RUN"
+printf '\n%s\n' "__YANDEX_RCLONE_PAYLOAD__" >> "$RUN"
+cat "$STAGE/payload.b64" >> "$RUN"
+chmod 0755 "$RUN"
+rm -rf "$STAGE"
+echo "готово: $RUN ($(du -h "$RUN" | cut -f1))"

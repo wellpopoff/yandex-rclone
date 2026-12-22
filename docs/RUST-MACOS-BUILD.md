@@ -113,6 +113,7 @@ bash rust/packaging/build-mac.sh
 packaging/rust/build-mac-rust/payload/                    # Rust-бинари, rclone, templates/, иконки, VERSION
 packaging/rust/build-mac-rust/Запустить установку.command
 packaging/rust/yandex-rclone-rust-<версия>.dmg               # если доступен hdiutil
+packaging/rust/yandex-rclone-install-rust-<версия>.run       # для автообновления macOS
 ```
 
 `rclone` для macOS arm64 скачивается при сборке (или берётся из кэша
