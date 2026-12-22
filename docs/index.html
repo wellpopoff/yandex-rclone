@@ -397,11 +397,12 @@
           установки, автообновления, публичные ссылки и пункт контекстного меню.
         </p>
         <div class="actions">
-          <a class="btn primary" href="https://github.com/wellpopoff/yandex-rclone/releases/download/v2.1.3/YandexDiskRclone-Setup-2.1.3.exe">Скачать для Windows</a>
-          <a class="btn" href="https://github.com/wellpopoff/yandex-rclone/releases/download/v2.1.3/yandex-rclone-install-rust-2.1.3.run">Скачать для Linux</a>
+          <a class="btn primary" href="https://github.com/wellpopoff/yandex-rclone/releases/download/v2.1.4/yandex-rclone-rust-2.1.4.dmg">Скачать для macOS</a>
+          <a class="btn" href="https://github.com/wellpopoff/yandex-rclone/releases/download/v2.1.3/YandexDiskRclone-Setup-2.1.3.exe">Windows 2.1.3</a>
+          <a class="btn" href="https://github.com/wellpopoff/yandex-rclone/releases/download/v2.1.3/yandex-rclone-install-rust-2.1.3.run">Linux 2.1.3</a>
           <a class="btn" href="#docs">Документация</a>
         </div>
-        <p class="hint">Версия 2.1.3 · Windows Setup (Rust) и Linux <code>.run</code> (Rust) · macOS — сборка из исходников · <a href="https://github.com/wellpopoff/yandex-rclone/releases">все релизы и SHA256SUMS</a></p>
+        <p class="hint">Версия 2.1.4 · macOS DMG (Rust, Apple Silicon, rclone внутри) · Windows Setup и Linux <code>.run</code> — 2.1.3 · <a href="https://github.com/wellpopoff/yandex-rclone/releases">все релизы и SHA256SUMS</a></p>
       </div>
     </section>
 
@@ -501,10 +502,11 @@
           <div class="panel">
             <h3>Первые шаги</h3>
             <ol class="steps">
+              <li><strong>macOS (Apple Silicon):</strong> скачайте <code>yandex-rclone-rust-2.1.4.dmg</code>, откройте и запустите установку — <code>rclone</code> уже внутри, Homebrew не нужен. Приложение появится в <code>~/Applications/yandex-rclone.app</code>.</li>
               <li><strong>Windows:</strong> скачайте <code>YandexDiskRclone-Setup-2.1.3.exe</code> из релизов и запустите — установка per-user, без прав администратора.</li>
               <li><strong>Linux:</strong> скачайте <code>yandex-rclone-install-rust-2.1.3.run</code> и запустите <code>sh yandex-rclone-install-rust-2.1.3.run</code>, либо соберите проект <code>bash scripts/build-linux.sh</code>.</li>
               <li>Пройдите мастер: подключение аккаунта и выбор папок (верхний уровень загружается сразу, вложенные — по «+»).</li>
-              <li>Управляйте синхронизацией из трея/панели (Windows), виджета KDE Plasma (Linux) или командой <code>control status --brief</code>.</li>
+              <li>Управляйте синхронизацией из трея/панели (Windows), виджета KDE Plasma (Linux), menu bar или приложения <code>yandex-rclone</code> (macOS).</li>
             </ol>
           </div>
           <div class="panel">
@@ -527,9 +529,22 @@
       <div class="wrap">
         <div class="section-head">
           <h2>Установка</h2>
-          <p>Готовые установщики для Windows и Linux (Rust) или сборка из исходников для всех платформ.</p>
+          <p>Готовые установщики для macOS, Windows и Linux (Rust) или сборка из исходников.</p>
         </div>
         <div class="download-grid">
+          <article class="download-card">
+            <h3>Установщик для macOS (Rust, Apple Silicon)</h3>
+            <p><code>yandex-rclone-rust-2.1.4.dmg</code></p>
+            <p>
+              Самодостаточный DMG: внутри <code>rclone v1.76.1</code> для arm64,
+              установщик и приложение <code>yandex-rclone.app</code> для
+              Applications/Launchpad. Homebrew и отдельный <code>rclone</code> не
+              нужны; после установки доступны menu bar, панель управления и
+              автозапуск.
+            </p>
+            <div class="spacer"></div>
+            <a class="btn primary" href="https://github.com/wellpopoff/yandex-rclone/releases/download/v2.1.4/yandex-rclone-rust-2.1.4.dmg">Скачать DMG 2.1.4</a>
+          </article>
           <article class="download-card">
             <h3>Установщик для Windows (Rust)</h3>
             <p><code>YandexDiskRclone-Setup-2.1.3.exe</code></p>
@@ -553,17 +568,17 @@
           </article>
         </div>
         <p class="note">
-          <strong>Что нового в 2.1.3:</strong> шаг «Папки» в мастере загружает верхний
-          уровень облака сразу, а вложенные папки — по «+» (без зависаний); убраны
-          лишние окна консоли, включая автозапуск sync после перезагрузки Windows;
-          панель, настройки и мастер переведены на нежно-зелёную
-          тему (светлая/тёмная/авто); исправлена утечка памяти панели (рендерер
-          <code>wgpu</code>, статус читается без постоянного запуска <code>control</code>).
-          Контрольные суммы — в <code>SHA256SUMS</code> на
-          странице релиза. Для macOS готового установщика нет — сборка из исходников по
-          <a href="https://github.com/wellpopoff/yandex-rclone/blob/main/docs/MAC-BUILD.md">docs/MAC-BUILD.md</a>
-          и
-          <a href="https://github.com/wellpopoff/yandex-rclone/blob/main/docs/RUST-MACOS-BUILD.md">docs/RUST-MACOS-BUILD.md</a>.
+          <strong>Что нового в 2.1.4:</strong> готовый macOS DMG для Apple Silicon
+          с <code>rclone</code> внутри и приложением <code>yandex-rclone.app</code>
+          в <code>~/Applications</code>; исправлено закрытие меню трея macOS и
+          «Выход» (закрывает все процессы приложения); усилена защита от удаления
+          облака при пустой папке, устойчивый разбор <code>config.json</code>,
+          watchdog с <code>SIGKILL</code>, watcher больше не теряет правки во время
+          синхронизации. Windows Setup и Linux <code>.run</code> версии 2.1.3
+          остаются доступны в релизе <code>v2.1.3</code>; в обновлённой сборке
+          Windows 2.1.3 исправлен автозапуск sync без окна консоли. Контрольные
+          суммы — в <code>SHA256SUMS</code> на странице релиза. Подробности — в
+          <a href="https://github.com/wellpopoff/yandex-rclone/blob/main/CHANGELOG.md">CHANGELOG.md</a>.
         </p>
         <p class="note">
           <strong>Проект не связан с ООО «Яндекс».</strong> <code>rclone</code> не входит
