@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 pub const BASE_EXCLUDES: &[&str] = &[
     "~$*",
@@ -101,16 +101,50 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Читает config.json так же терпимо, как Python-версия:
-    /// null-значения игнорируются, неизвестные ключи не мешают.
+    /// Читает config.json терпимо: неизвестные ключи и null игнорируются,
+    /// а неверный тип одного поля не сбрасывает остальные настройки.
     pub fn load(path: &Path) -> Self {
         let text = std::fs::read_to_string(path).unwrap_or_default();
-        let mut value: Value =
-            serde_json::from_str(&text).unwrap_or_else(|_| Value::Object(Default::default()));
-        if let Some(obj) = value.as_object_mut() {
-            obj.retain(|_, v| !v.is_null());
+        let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        let defaults = serde_json::to_value(Config::default()).unwrap_or(Value::Null);
+        let mut sanitized = Map::new();
+        if let (Some(obj), Some(defaults)) = (value.as_object(), defaults.as_object()) {
+            for (key, value) in obj {
+                if value.is_null() {
+                    continue;
+                }
+                let Some(default) = defaults.get(key) else {
+                    continue;
+                };
+                let accepted = if key == "folders" || key == "excludes" {
+                    value.as_array().map(|items| {
+                        Value::Array(
+                            items
+                                .iter()
+                                .filter(|item| item.is_string())
+                                .cloned()
+                                .collect(),
+                        )
+                    })
+                } else if default.is_null() {
+                    // notify/links/integration — произвольные JSON-значения.
+                    Some(value.clone())
+                } else {
+                    match default {
+                        Value::Bool(_) if value.is_boolean() => Some(value.clone()),
+                        Value::Number(_) if value.as_i64().is_some() => Some(value.clone()),
+                        Value::String(_) if value.is_string() => Some(value.clone()),
+                        Value::Array(_) if value.is_array() => Some(value.clone()),
+                        Value::Object(_) if value.is_object() => Some(value.clone()),
+                        _ => None,
+                    }
+                };
+                if let Some(value) = accepted {
+                    sanitized.insert(key.clone(), value);
+                }
+            }
         }
-        let mut cfg: Config = serde_json::from_value(value).unwrap_or_default();
+        let mut cfg: Config = serde_json::from_value(Value::Object(sanitized)).unwrap_or_default();
         cfg.normalize();
         cfg
     }
@@ -119,9 +153,19 @@ impl Config {
         let mut set = BTreeSet::new();
         for folder in &self.folders {
             let folder = folder.trim().trim_matches('/').to_string();
-            if !folder.is_empty() {
-                set.insert(folder);
+            if folder.is_empty() {
+                continue;
             }
+            // Имя папки не должно выводить за пределы localRoot (.., absolute
+            // path, Windows drive prefix). Иначе config.json мог бы заставить
+            // демон синхронизировать чужой каталог.
+            if !Path::new(&folder)
+                .components()
+                .all(|component| matches!(component, Component::Normal(_)))
+            {
+                continue;
+            }
+            set.insert(folder);
         }
         let mut folders: Vec<String> = set.into_iter().collect();
         folders.sort_by_key(|f| f.matches('/').count());
@@ -151,6 +195,33 @@ impl Config {
         } else {
             "modtime".to_string()
         };
+
+        let resolve = self.conflict_resolve.trim().to_ascii_lowercase();
+        self.conflict_resolve = if matches!(
+            resolve.as_str(),
+            "none" | "newer" | "older" | "path1" | "path2" | "larger" | "smaller"
+        ) {
+            resolve
+        } else {
+            "none".to_string()
+        };
+        let loser = self.conflict_loser.trim().to_ascii_lowercase();
+        self.conflict_loser = if matches!(loser.as_str(), "num" | "pathname" | "delete") {
+            loser
+        } else {
+            "pathname".to_string()
+        };
+
+        // Диапазоны как в Python-версии: защищают от опечаток и от
+        // случайного отключения защит вроде maxDelete или skipAfterFailures.
+        self.interval_seconds = self.interval_seconds.clamp(30, 86_400);
+        self.max_delete = self.max_delete.clamp(0, 100_000);
+        self.transfers = self.transfers.clamp(1, 32);
+        self.checkers = self.checkers.clamp(1, 64);
+        self.tpslimit = self.tpslimit.clamp(0, 50);
+        self.skip_after_failures = self.skip_after_failures.clamp(1, 1000);
+        self.max_run_minutes = self.max_run_minutes.clamp(0, 1440);
+        self.stall_minutes = self.stall_minutes.clamp(0, 120);
         self.watch_debounce_ms = self.watch_debounce_ms.clamp(500, 60_000);
         self.watch_cooldown_seconds = self.watch_cooldown_seconds.clamp(30, 3600);
     }
@@ -244,5 +315,97 @@ mod tests {
         assert_eq!(cfg.track_renames_strategy, "hash");
         assert_eq!(cfg.watch_debounce_ms, 60_000);
         assert_eq!(cfg.watch_cooldown_seconds, 3600);
+    }
+
+    fn temp_config(name: &str, json: &str) -> PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "yandex-rclone-config-{name}-{}-{unique}.json",
+            std::process::id()
+        ));
+        std::fs::write(&path, json).unwrap();
+        path
+    }
+
+    #[test]
+    fn bad_field_keeps_other_settings() {
+        let path = temp_config(
+            "bad-field",
+            r#"{
+                "remote": "custom",
+                "folders": ["Docs", 42, "Photos"],
+                "intervalSeconds": "oops",
+                "transfers": 8,
+                "deleteEmptyFolders": true,
+                "unknownKey": {"kept": "ignored"}
+            }"#,
+        );
+        let cfg = Config::load(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(cfg.remote, "custom");
+        assert_eq!(cfg.folders, vec!["Docs".to_string(), "Photos".to_string()]);
+        assert_eq!(cfg.interval_seconds, Config::default().interval_seconds);
+        assert_eq!(cfg.transfers, 8);
+        assert!(cfg.delete_empty_folders);
+    }
+
+    #[test]
+    fn normalize_clamps_numeric_and_conflict_fields() {
+        let mut cfg = Config {
+            interval_seconds: 1,
+            max_delete: -5,
+            transfers: 0,
+            checkers: 1000,
+            tpslimit: 999,
+            skip_after_failures: 0,
+            max_run_minutes: -1,
+            stall_minutes: 9999,
+            conflict_resolve: "BOGUS".into(),
+            conflict_loser: "BOGUS".into(),
+            ..Config::default()
+        };
+        cfg.normalize();
+        assert_eq!(cfg.interval_seconds, 30);
+        assert_eq!(cfg.max_delete, 0);
+        assert_eq!(cfg.transfers, 1);
+        assert_eq!(cfg.checkers, 64);
+        assert_eq!(cfg.tpslimit, 50);
+        assert_eq!(cfg.skip_after_failures, 1);
+        assert_eq!(cfg.max_run_minutes, 0);
+        assert_eq!(cfg.stall_minutes, 120);
+        assert_eq!(cfg.conflict_resolve, "none");
+        assert_eq!(cfg.conflict_loser, "pathname");
+    }
+
+    #[test]
+    fn normalize_drops_folders_escaping_root() {
+        let mut cfg = Config {
+            folders: vec![
+                "../escape".into(),
+                "Docs".into(),
+                "a/../../outside".into(),
+                "a/../b".into(),
+                ".".into(),
+                "Photos/2026".into(),
+            ],
+            ..Config::default()
+        };
+        cfg.normalize();
+        assert_eq!(
+            cfg.folders,
+            vec!["Docs".to_string(), "Photos/2026".to_string()]
+        );
+    }
+
+    #[test]
+    fn invalid_json_falls_back_to_defaults() {
+        let path = temp_config("invalid", "{not json");
+        let cfg = Config::load(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(cfg.remote, Config::default().remote);
+        assert!(cfg.folders.is_empty());
     }
 }

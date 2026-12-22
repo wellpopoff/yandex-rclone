@@ -33,6 +33,7 @@ fn main() {
 }
 
 /// Открывает окно настроек — конфигуратор, установленный рядом с треем.
+#[cfg(target_os = "linux")]
 fn open_settings() {
     let name = if cfg!(windows) {
         "YandexDiskConfigurator"
@@ -999,6 +1000,7 @@ mod macos_tray {
         Menu(String),
     }
 
+    #[derive(Clone, PartialEq, Eq)]
     struct TrayState {
         state: String,
         folder: String,
@@ -1009,6 +1011,7 @@ mod macos_tray {
     struct App {
         proxy: EventLoopProxy<UserEvent>,
         tray: Option<TrayIcon>,
+        menu: Option<MenuHandles>,
         state: TrayState,
         icon_state: String,
         started: bool,
@@ -1095,30 +1098,64 @@ mod macos_tray {
         format!("Яндекс.Диск — {}", state_text(&state.state))
     }
 
-    fn build_menu(state: &TrayState) -> Menu {
+    /// Дешёвый признак изменения состояния: mtime/размер status.json и наличие
+    /// флага паузы. Нужен, чтобы не будить event loop winit каждые 2 секунды,
+    /// пока меню открыто.
+    fn state_signature() -> (Option<std::time::SystemTime>, u64, bool) {
+        let meta = std::fs::metadata(paths::status_path()).ok();
+        let modified = meta.as_ref().and_then(|value| value.modified().ok());
+        let len = meta.map(|value| value.len()).unwrap_or(0);
+        let paused = paths::flags_dir().join("pause").exists();
+        (modified, len, paused)
+    }
+
+    struct MenuHandles {
+        status: MenuItem,
+        folder: MenuItem,
+        error: MenuItem,
+        pause: MenuItem,
+    }
+
+    fn folder_text(state: &TrayState) -> String {
+        if state.folder.is_empty() {
+            "Папка: не выбрана".to_string()
+        } else {
+            format!("Папка: {}", state.folder)
+        }
+    }
+
+    fn error_text(state: &TrayState) -> String {
+        const MAX_CHARS: usize = 120;
+        match &state.error {
+            Some(error) => {
+                let short: String = error.chars().take(MAX_CHARS).collect();
+                if error.chars().count() > MAX_CHARS {
+                    format!("Ошибка: {short}…")
+                } else {
+                    format!("Ошибка: {short}")
+                }
+            }
+            None => "Ошибок нет".to_string(),
+        }
+    }
+
+    fn pause_text(state: &TrayState) -> &'static str {
+        if state.paused {
+            "Продолжить"
+        } else {
+            "Пауза"
+        }
+    }
+
+    fn build_menu(state: &TrayState) -> (Menu, MenuHandles) {
         let menu = Menu::new();
-        let _ = menu.append(&MenuItem::with_id(
-            "status",
-            state_text(&state.state),
-            false,
-            None,
-        ));
-        if !state.folder.is_empty() {
-            let _ = menu.append(&MenuItem::with_id(
-                "folder-info",
-                format!("Папка: {}", state.folder),
-                false,
-                None,
-            ));
-        }
-        if let Some(error) = &state.error {
-            let _ = menu.append(&MenuItem::with_id(
-                "error-info",
-                format!("Ошибка: {error}"),
-                false,
-                None,
-            ));
-        }
+        let status = MenuItem::with_id("status", state_text(&state.state), false, None);
+        let folder = MenuItem::with_id("folder-info", folder_text(state), false, None);
+        let error = MenuItem::with_id("error-info", error_text(state), false, None);
+        let pause = MenuItem::with_id("pause", pause_text(state), true, None);
+        let _ = menu.append(&status);
+        let _ = menu.append(&folder);
+        let _ = menu.append(&error);
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&MenuItem::with_id("sync", "Синхронизировать", true, None));
         let _ = menu.append(&MenuItem::with_id(
@@ -1127,16 +1164,7 @@ mod macos_tray {
             true,
             None,
         ));
-        let _ = menu.append(&MenuItem::with_id(
-            "pause",
-            if state.paused {
-                "Продолжить"
-            } else {
-                "Пауза"
-            },
-            true,
-            None,
-        ));
+        let _ = menu.append(&pause);
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&MenuItem::with_id(
             "open-folder",
@@ -1154,7 +1182,15 @@ mod macos_tray {
         ));
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&MenuItem::with_id("quit", "Выход", true, None));
-        menu
+        (
+            menu,
+            MenuHandles {
+                status,
+                folder,
+                error,
+                pause,
+            },
+        )
     }
 
     fn run_control(action: &str) {
@@ -1162,19 +1198,46 @@ mod macos_tray {
         let _ = platform::spawn_detached(&control, &[action]);
     }
 
+    fn open_settings_panel() {
+        let exe = platform::app_path("yandex-rclone-installer-gui");
+        if !exe.exists() {
+            eprintln!("yandex-rclone-tray: не найден {}", exe.display());
+            return;
+        }
+        // Как в Windows-трее: открываем панель управления сразу на вкладке
+        // настроек, а не мастер установки/первичной настройки.
+        let _ = platform::spawn_detached(&exe, &["--panel", "--tab", "settings"]);
+    }
+
     impl App {
         fn refresh(&mut self) {
-            self.state = read_state();
+            let next = read_state();
+            // Пока состояние не изменилось, не трогаем NSStatusItem: на macOS
+            // замена меню во время его открытия ломает/закрывает меню.
+            if next == self.state {
+                return;
+            }
+            let state_changed = next.state != self.state.state;
+            self.state = next;
             let Some(tray) = &self.tray else {
                 return;
             };
-            tray.set_menu(Some(Box::new(build_menu(&self.state))));
-            let _ = tray.set_tooltip(Some(tooltip(&self.state)));
-            if self.icon_state != self.state.state {
-                if let Some(icon) = load_icon(&self.state.state) {
-                    let _ = tray.set_icon(Some(icon));
+            // Обновляем пункты существующего меню на месте, а не заменяем
+            // NSMenu: иначе открытое меню закрывается при смене статуса.
+            if let Some(menu) = &self.menu {
+                menu.status.set_text(state_text(&self.state.state));
+                menu.folder.set_text(folder_text(&self.state));
+                menu.error.set_text(error_text(&self.state));
+                menu.pause.set_text(pause_text(&self.state));
+            }
+            if state_changed {
+                let _ = tray.set_tooltip(Some(tooltip(&self.state)));
+                if self.icon_state != self.state.state {
+                    if let Some(icon) = load_icon(&self.state.state) {
+                        let _ = tray.set_icon(Some(icon));
+                    }
+                    self.icon_state = self.state.state.clone();
                 }
-                self.icon_state = self.state.state.clone();
             }
         }
 
@@ -1185,9 +1248,24 @@ mod macos_tray {
                 "pause" => run_control(if self.state.paused { "resume" } else { "pause" }),
                 "open-folder" => run_control("open-folder"),
                 "log" => run_control("open-log"),
-                "settings" => super::open_settings(),
+                "settings" => open_settings_panel(),
                 "restart" => run_control("restart"),
                 "quit" => {
+                    // «Выход» закрывает всё приложение, а не только иконку:
+                    // синхронно выгружаем LaunchAgent синхронизации и завершаем
+                    // панель/control/утилиты. Трей выходит штатно (код 0),
+                    // поэтому его LaunchAgent не перезапускает иконку;
+                    // при следующем входе оба агента снова стартуют.
+                    let script = concat!(
+                        "launchctl bootout gui/$(id -u)/com.yandex.rclone >/dev/null 2>&1 || true; ",
+                        "for n in yandex-rclone-installer-gui yandex-rclone-installer ",
+                        "yandex-rclone-control yandex-rclone-sync yandex-rclone-link ",
+                        "yandex-rclone-menu yandex-rclone-setup-oauth yandex-rclone-setup-webdav; do ",
+                        "pkill -TERM -x \"$n\" >/dev/null 2>&1 || true; done"
+                    );
+                    let _ = std::process::Command::new("/bin/sh")
+                        .args(["-c", script])
+                        .status();
                     event_loop.exit();
                     return;
                 }
@@ -1204,8 +1282,9 @@ mod macos_tray {
             }
             self.started = true;
             self.state = read_state();
+            let (menu, handles) = build_menu(&self.state);
             let mut builder = TrayIconBuilder::new()
-                .with_menu(Box::new(build_menu(&self.state)))
+                .with_menu(Box::new(menu))
                 .with_tooltip(tooltip(&self.state))
                 .with_menu_on_left_click(true);
             if let Some(icon) = load_icon(&self.state.state) {
@@ -1214,6 +1293,7 @@ mod macos_tray {
             match builder.build() {
                 Ok(tray) => {
                     self.tray = Some(tray);
+                    self.menu = Some(handles);
                     self.icon_state = self.state.state.clone();
                 }
                 Err(err) => {
@@ -1223,10 +1303,18 @@ mod macos_tray {
                 }
             }
             let proxy = self.proxy.clone();
-            std::thread::spawn(move || loop {
-                std::thread::sleep(Duration::from_secs(2));
-                if proxy.send_event(UserEvent::Refresh).is_err() {
-                    break;
+            std::thread::spawn(move || {
+                let mut last = state_signature();
+                loop {
+                    std::thread::sleep(Duration::from_secs(2));
+                    let signature = state_signature();
+                    if signature == last {
+                        continue;
+                    }
+                    last = signature;
+                    if proxy.send_event(UserEvent::Refresh).is_err() {
+                        break;
+                    }
                 }
             });
         }
@@ -1260,11 +1348,44 @@ mod macos_tray {
         let mut app = App {
             proxy,
             tray: None,
+            menu: None,
             state: read_state(),
             icon_state: String::new(),
             started: false,
         };
         event_loop.run_app(&mut app)?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn state(state: &str, folder: &str, error: Option<&str>, paused: bool) -> TrayState {
+            TrayState {
+                state: state.to_string(),
+                folder: folder.to_string(),
+                error: error.map(ToString::to_string),
+                paused,
+            }
+        }
+
+        #[test]
+        fn menu_texts_cover_empty_and_long_values() {
+            let idle = state("idle", "", None, false);
+            assert_eq!(folder_text(&idle), "Папка: не выбрана");
+            assert_eq!(error_text(&idle), "Ошибок нет");
+            assert_eq!(pause_text(&idle), "Пауза");
+
+            let paused = state("paused", "Docs", None, true);
+            assert_eq!(folder_text(&paused), "Папка: Docs");
+            assert_eq!(pause_text(&paused), "Продолжить");
+
+            let long = "x".repeat(200);
+            let failed = state("error", "Docs", Some(long.as_str()), false);
+            let text = error_text(&failed);
+            assert!(text.ends_with('…'));
+            assert!(text.chars().count() < 140);
+        }
     }
 }

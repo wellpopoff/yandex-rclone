@@ -71,3 +71,5 @@ jobs:
         run: cargo fmt --all --manifest-path rust/Cargo.toml -- --check
       - name: cargo check
         run: cargo check --workspace --manifest-path rust/Cargo.toml
+      - name: cargo test
+        run: cargo test --workspace --manifest-path rust/Cargo.toml

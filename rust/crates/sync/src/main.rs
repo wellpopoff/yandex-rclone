@@ -34,6 +34,11 @@ const CLOUD_CACHE_TTL_SECS: u64 = 3600;
 const MIN_LOCAL_FREE: u64 = 1024 * 1024 * 1024;
 const MIN_CLOUD_FREE: u64 = 200 * 1024 * 1024;
 
+/// Жёсткий предел числа удалений для зеркалирования пустой папки. Даже если
+/// пользователь отключил maxDelete для обычного bisync (0), destructive-проход
+/// не должен быть безлимитным.
+const EMPTY_MIRROR_MAX_DELETE: i64 = 100;
+
 #[derive(Parser, Debug)]
 #[command(
     name = "yandex-rclone-sync",
@@ -93,10 +98,6 @@ fn run(args: Args) -> Result<()> {
     let _ = fs::remove_file(paths::flags_dir().join("watch-dirty"));
 
     let mut last_quota = Instant::now() - Duration::from_secs(3600);
-    let suppress_watch = Arc::new(AtomicBool::new(false));
-    // Имя папки, которую прямо сейчас обрабатывает bisync: её собственные
-    // события (скачанные файлы) игнорируем, а правки в остальных папках копим.
-    let syncing_folder: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let mut folder_watcher: Option<FolderWatcher> = None;
     let mut pending_dirty: HashSet<String> = HashSet::new();
     let mut history: HashMap<String, FolderHistory> = HashMap::new();
@@ -119,13 +120,7 @@ fn run(args: Args) -> Result<()> {
             continue;
         }
         status.set("paused", json!(false));
-        update_watcher(
-            &mut folder_watcher,
-            &cfg,
-            &suppress_watch,
-            &syncing_folder,
-            &stop,
-        );
+        update_watcher(&mut folder_watcher, &cfg, &stop);
 
         // hash перечитывает все файлы для md5 на каждом цикле — на HDD это
         // главный источник нагрузки; предупреждаем один раз на конфигурацию.
@@ -149,8 +144,9 @@ fn run(args: Args) -> Result<()> {
             platform::spawn_detached(&control, &["check-update", "--if-due", "--auto"]);
         }
 
-        if last_quota.elapsed() >= Duration::from_secs(900) {
-            // Квота — отдельным вызовом rclone about (пока не критично для синхронизации).
+        let check_quota = last_quota.elapsed() >= Duration::from_secs(900);
+        if check_quota {
+            // Квота — отдельным вызовом rclone about, не чаще раза в 15 минут.
             last_quota = Instant::now();
         }
 
@@ -176,25 +172,19 @@ fn run(args: Args) -> Result<()> {
             );
         }
 
-        // События наблюдения во время цикла — это почти всегда наши же
-        // скачанные файлы; игнорируем только папку, которую обрабатывает
-        // bisync (см. syncing_folder), а правки в остальных папках копим.
-        // Небольшая пауза после цикла даёт событиям bisync «осесть».
-        suppress_watch.store(true, Ordering::Relaxed);
+        // Небольшая пауза после цикла даёт событиям файловой системы «осесть»;
+        // наблюдатель больше не подавляется, поэтому правки в синхронизируемой
+        // папке тоже попадают в watch-dirty.
         let cycle_result = cycle(
             &cfg,
             &mut status,
             &stop,
             args.dry_run,
             only.as_deref(),
-            &syncing_folder,
             &mut history,
+            check_quota,
         );
         sleep_cancellable(Duration::from_millis(500), &stop);
-        if let Ok(mut active) = syncing_folder.lock() {
-            *active = None;
-        }
-        suppress_watch.store(false, Ordering::Relaxed);
         cycle_result?;
         last_cycle_end = Instant::now();
         if is_full {
@@ -241,13 +231,7 @@ fn sleep_cancellable(duration: Duration, stop: &Arc<AtomicBool>) {
 
 /// Создаёт/пересоздаёт наблюдатель при смене watch/watchDebounceMs/папок/
 /// исключений в конфиге; при `watch: false` выключает его.
-fn update_watcher(
-    slot: &mut Option<FolderWatcher>,
-    cfg: &Config,
-    suppress: &Arc<AtomicBool>,
-    syncing_folder: &Arc<Mutex<Option<String>>>,
-    stop: &Arc<AtomicBool>,
-) {
+fn update_watcher(slot: &mut Option<FolderWatcher>, cfg: &Config, stop: &Arc<AtomicBool>) {
     if !cfg.watch {
         if slot.take().is_some() {
             log(&paths::log_path(), "WATCH: наблюдение выключено");
@@ -268,12 +252,7 @@ fn update_watcher(
         None => true,
     };
     if need_new {
-        match FolderWatcher::start(
-            signature,
-            suppress.clone(),
-            syncing_folder.clone(),
-            stop.clone(),
-        ) {
+        match FolderWatcher::start(signature, stop.clone()) {
             Ok(watcher) => {
                 log(
                     &paths::log_path(),
@@ -448,19 +427,32 @@ fn read_resync() -> Option<Value> {
     Some(serde_json::from_str(&text).unwrap_or_else(|_| json!("all")))
 }
 
+fn final_cycle_state(all_ok: bool, has_missing: bool, stopped: bool) -> &'static str {
+    if stopped {
+        "idle"
+    } else if !all_ok {
+        "error"
+    } else if has_missing {
+        "needs-resync"
+    } else {
+        "idle"
+    }
+}
+
 fn cycle(
     cfg: &Config,
     status: &mut Status,
     stop: &Arc<AtomicBool>,
     dry_run: bool,
     only: Option<&[String]>,
-    syncing: &Arc<Mutex<Option<String>>>,
     history: &mut HashMap<String, FolderHistory>,
+    check_quota: bool,
 ) -> Result<()> {
     // Состояние до цикла нужно, чтобы не повторять уведомление об одной и той
     // же ошибке каждые 10 минут.
     let previous_state = status.get_str("state").unwrap_or_default();
     apply_conflict_requests(status);
+    apply_skip_requests();
     // flags/resync читаем только в полном цикле: частичный (по watcher) не
     // должен «съесть» запрос на пересинхронизацию других папок.
     let request = if only.is_none() { read_resync() } else { None };
@@ -530,23 +522,26 @@ fn cycle(
         },
     };
 
-    if let Some(quota) = cloud_quota(cfg) {
-        if let Some(free) = quota.get("free").and_then(Value::as_u64) {
-            status.set("quota", quota.clone());
-            if free < MIN_CLOUD_FREE {
-                let message = format!("мало места в облаке: свободно {} МБ", free / (1024 * 1024));
-                status.set("state", json!("error"));
-                status.set("lastError", json!(message));
-                status.set("lastErrorTime", json!(now_iso()));
-                status.save()?;
-                log(&paths::log_path(), &format!("SPACE: {message}"));
-                if notify_enabled(cfg, "errors") && previous_state != "error" {
-                    platform::notify("Яндекс.Диск: мало места", &message);
+    if check_quota {
+        if let Some(quota) = cloud_quota(cfg) {
+            if let Some(free) = quota.get("free").and_then(Value::as_u64) {
+                status.set("quota", quota.clone());
+                if free < MIN_CLOUD_FREE {
+                    let message =
+                        format!("мало места в облаке: свободно {} МБ", free / (1024 * 1024));
+                    status.set("state", json!("error"));
+                    status.set("lastError", json!(message));
+                    status.set("lastErrorTime", json!(now_iso()));
+                    status.save()?;
+                    log(&paths::log_path(), &format!("SPACE: {message}"));
+                    if notify_enabled(cfg, "errors") && previous_state != "error" {
+                        platform::notify("Яндекс.Диск: мало места", &message);
+                    }
+                    return Ok(());
                 }
-                return Ok(());
+            } else {
+                status.set("quota", quota);
             }
-        } else {
-            status.set("quota", quota);
         }
     }
 
@@ -608,6 +603,8 @@ fn cycle(
     status.set("foldersTotal", json!(total));
     status.set("foldersDone", json!(0));
     if pending.is_empty() {
+        let state = final_cycle_state(true, !missing.is_empty(), stop.load(Ordering::Relaxed));
+        status.set("state", json!(state));
         status.set("needsResync", json!(missing));
         status.set("cycleFinished", json!(now_iso()));
         status.save()?;
@@ -626,14 +623,16 @@ fn cycle(
             return Ok(());
         }
         status.set("folder", json!(folder));
-        if let Ok(mut active) = syncing.lock() {
-            *active = Some(folder.clone());
-        }
         let folder_started = Instant::now();
         let requested = resync_all || resync_set.contains(&folder);
         let (mut ok, mut error, mut needs) = run_bisync(
             cfg, status, &folder, &remote, &local, requested, dry_run, stop,
         )?;
+        if stop.load(Ordering::Relaxed) {
+            status.set("folder", Value::Null);
+            status.folder(&folder, "idle", None, None);
+            break;
+        }
 
         // Файл могли изменить во время передачи (активные журналы, сессии,
         // сборки). rclone в этом случае роняет весь проход, хотя достаточно
@@ -652,7 +651,13 @@ fn cycle(
             needs = retry_needs;
         }
 
-        if !ok && needs && !requested && !dry_run && !hold_path(&folder).exists() {
+        if !ok
+            && needs
+            && !requested
+            && !dry_run
+            && !stop.load(Ordering::Relaxed)
+            && !hold_path(&folder).exists()
+        {
             log(
                 &paths::log_path(),
                 &format!("RETRY [{folder}] требуется resync, повторяю автоматически (однократно)"),
@@ -665,6 +670,11 @@ fn cycle(
             if !ok {
                 let _ = fs::write(hold_path(&folder), now_iso());
             }
+        }
+        if stop.load(Ordering::Relaxed) {
+            status.set("folder", Value::Null);
+            status.folder(&folder, "idle", None, None);
+            break;
         }
 
         if ok {
@@ -679,9 +689,6 @@ fn cycle(
             status.set("lastError", json!(error));
             status.set("lastErrorTime", json!(now_iso()));
         }
-        if let Ok(mut active) = syncing.lock() {
-            *active = None;
-        }
         history.insert(
             folder.clone(),
             FolderHistory {
@@ -692,9 +699,18 @@ fn cycle(
     }
 
     status.set("foldersDone", json!(total));
-    let final_state = if all_ok { "idle" } else { "error" };
+    let final_state = final_cycle_state(all_ok, !missing.is_empty(), stop.load(Ordering::Relaxed));
     status.set("state", json!(final_state));
     status.set("needsResync", json!(missing));
+    if all_ok && !missing.is_empty() {
+        // Не теряем предупреждение о ненайденных папках после успешных
+        // проходов по остальным: успешный folder() очищает lastError.
+        status.set(
+            "lastError",
+            json!(format!("Папки не найдены в облаке: {}", missing.join(", "))),
+        );
+        status.set("lastErrorTime", json!(now_iso()));
+    }
     status.set("cycleFinished", json!(now_iso()));
     apply_conflict_requests(status);
     status.save()?;
@@ -851,8 +867,28 @@ fn apply_conflict_requests(status: &mut Status) {
     status.set("conflicts", Value::Array(list));
 }
 
+/// Сбрасывает skip.json по флагу от `control retry-skipped`: control не пишет
+/// skip.json напрямую, чтобы не перезаписать его параллельным сохранением демона.
+fn apply_skip_requests() {
+    let flag = paths::flags_dir().join("retry-skipped");
+    if flag.exists() {
+        let _ = fs::remove_file(&flag);
+        let _ = fs::remove_file(paths::skip_path());
+    }
+}
+
+/// Ближайший существующий предок localRoot: если папка ещё не создана,
+/// свободное место проверяем на диске её родителя, а не отключаем проверку.
+fn space_check_path(cfg: &Config) -> PathBuf {
+    let root = cfg.local_root_path();
+    root.ancestors()
+        .find(|path| path.exists())
+        .map(Path::to_path_buf)
+        .unwrap_or(root)
+}
+
 fn local_space_problem(cfg: &Config) -> Option<String> {
-    let free = fs2::available_space(Path::new(&cfg.local_root)).ok()?;
+    let free = fs2::available_space(space_check_path(cfg)).ok()?;
     if free < MIN_LOCAL_FREE {
         Some(format!(
             "мало места на диске: свободно {} МБ",
@@ -1326,7 +1362,7 @@ fn run_bisync(
             &paths::log_path(),
             &format!("STOP [{folder}] синхронизация прервана остановкой демона"),
         );
-        return Ok((true, String::new(), false));
+        return Ok((false, "остановлено".to_string(), false));
     }
     if timed_out.load(Ordering::Relaxed) {
         let file = last_file.lock().unwrap().clone();
@@ -1535,19 +1571,18 @@ fn run_bisync(
     Ok((false, summary, needs))
 }
 
-fn mirror_empty_folder(
-    cfg: &Config,
-    status: &mut Status,
-    folder: &str,
-    remote: &str,
-    local: &Path,
-    dry_run: bool,
-    stop: &Arc<AtomicBool>,
-) -> Result<(bool, String, bool)> {
-    log(
-        &paths::log_path(),
-        &format!("EMPTY [{folder}] локальная папка пуста — удаляю содержимое в облаке"),
-    );
+fn mirror_delete_limit(cfg: &Config) -> i64 {
+    if cfg.max_delete > 0 {
+        cfg.max_delete
+    } else {
+        EMPTY_MIRROR_MAX_DELETE
+    }
+}
+
+/// Аргументы одностороннего зеркала local -> remote для случая, когда
+/// локальная папка очищена полностью. Вынесено отдельно, чтобы тесты
+/// проверяли наличие destructive-защит.
+fn mirror_sync_args(cfg: &Config, local: &Path, remote: &str, dry_run: bool) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "sync".into(),
         local.to_string_lossy().into_owned(),
@@ -1560,6 +1595,64 @@ fn mirror_empty_folder(
         args.push("--max-delete-size".into());
         args.push(cfg.max_delete_size.clone());
     }
+    args.push("--max-delete".into());
+    args.push(mirror_delete_limit(cfg).to_string());
+    if dry_run {
+        args.push("--dry-run".into());
+    }
+    args
+}
+
+fn mirror_empty_folder(
+    cfg: &Config,
+    status: &mut Status,
+    folder: &str,
+    remote: &str,
+    local: &Path,
+    dry_run: bool,
+    stop: &Arc<AtomicBool>,
+) -> Result<(bool, String, bool)> {
+    // Дополнительная защита от ложной «пустой папки»: если корень или сама
+    // папка недоступны как каталог, ничего в облаке не удаляем.
+    let local_root = cfg.local_root_path();
+    if !local_root.is_dir() || !local.is_dir() {
+        let reason = "локальная папка недоступна — удаление в облаке отменено";
+        log(&paths::log_path(), &format!("EMPTY [{folder}] {reason}"));
+        return Ok((false, reason.to_string(), false));
+    }
+    let max_delete = mirror_delete_limit(cfg);
+    if !dry_run {
+        // Сначала считаем файлы в облаке: --max-delete у rclone срабатывает
+        // уже после части удалений. Если файлов больше лимита, не удаляем
+        // ничего. Не смогли посчитать — тоже отказываемся от удаления.
+        let count = match list_remote_files(remote)? {
+            Some(files) => files.len() as i64,
+            None => {
+                let reason = "не удалось оценить число файлов в облаке — удаление отменено";
+                log(&paths::log_path(), &format!("EMPTY [{folder}] {reason}"));
+                return Ok((false, reason.to_string(), false));
+            }
+        };
+        if count > max_delete {
+            let reason = format!(
+                "в облаке {count} файлов — больше лимита удаления {max_delete}; удаление отменено"
+            );
+            log(&paths::log_path(), &format!("EMPTY [{folder}] {reason}"));
+            return Ok((false, reason, false));
+        }
+    }
+    log(
+        &paths::log_path(),
+        &format!(
+            "EMPTY [{folder}] локальная папка пуста — {} содержимое в облаке",
+            if dry_run {
+                "проверяю удаление"
+            } else {
+                "удаляю"
+            }
+        ),
+    );
+    let args = mirror_sync_args(cfg, local, remote, dry_run);
     let output = run_rclone(&args, 1800)?;
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
@@ -1573,6 +1666,13 @@ fn mirror_empty_folder(
             &format!("EMPTY-FAIL [{folder}] {summary}"),
         );
         return Ok((false, summary, false));
+    }
+    if dry_run {
+        log(
+            &paths::log_path(),
+            &format!("EMPTY-DRY-RUN [{folder}] удаление не выполнялось"),
+        );
+        return Ok((true, String::new(), false));
     }
     let result = run_bisync(cfg, status, folder, remote, local, true, dry_run, stop)?;
     if result.0 {
@@ -1752,7 +1852,59 @@ fn hold_path(folder: &str) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::transient_error;
+    use super::{final_cycle_state, mirror_sync_args, space_check_path, transient_error};
+    use std::path::Path;
+    use yandex_rclone_core::config::Config;
+
+    fn arg_value<'a>(args: &'a [String], key: &str) -> Option<&'a str> {
+        args.iter()
+            .position(|item| item == key)
+            .and_then(|index| args.get(index + 1))
+            .map(String::as_str)
+    }
+
+    #[test]
+    fn mirror_args_always_cap_deletions_and_honour_dry_run() {
+        let cfg = Config {
+            max_delete: 7,
+            max_delete_size: "1G".into(),
+            ..Config::default()
+        };
+        let args = mirror_sync_args(&cfg, Path::new("/tmp/local"), "yandex:Docs", true);
+        assert_eq!(args[0], "sync");
+        assert_eq!(arg_value(&args, "--max-delete"), Some("7"));
+        assert_eq!(arg_value(&args, "--max-delete-size"), Some("1G"));
+        assert!(args.iter().any(|item| item == "--dry-run"));
+        assert!(args.iter().any(|item| item == ".git/**"));
+
+        let cfg = Config {
+            max_delete: 0,
+            ..Config::default()
+        };
+        let args = mirror_sync_args(&cfg, Path::new("/tmp/local"), "yandex:Docs", false);
+        let expected = super::EMPTY_MIRROR_MAX_DELETE.to_string();
+        assert_eq!(arg_value(&args, "--max-delete"), Some(expected.as_str()));
+        assert!(!args.iter().any(|item| item == "--dry-run"));
+    }
+
+    #[test]
+    fn space_check_expands_tilde() {
+        let cfg = Config {
+            local_root: "~/__yandex_rclone_missing_test__".into(),
+            ..Config::default()
+        };
+        let path = space_check_path(&cfg);
+        assert!(path.is_absolute());
+        assert!(!path.to_string_lossy().starts_with('~'));
+    }
+
+    #[test]
+    fn final_state_reflects_errors_and_missing_folders() {
+        assert_eq!(final_cycle_state(true, false, false), "idle");
+        assert_eq!(final_cycle_state(true, true, false), "needs-resync");
+        assert_eq!(final_cycle_state(false, false, false), "error");
+        assert_eq!(final_cycle_state(false, true, true), "idle");
+    }
 
     #[test]
     fn disk_not_found_is_transient() {

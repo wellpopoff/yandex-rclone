@@ -36,12 +36,9 @@ setup, installer, tray, GUI). Целевая архитектура — **arm64*
   . "$HOME/.cargo/env"
   rustc --version
   ```
-- Homebrew для Apple Silicon (префикс `/opt/homebrew`):
-  ```sh
-  eval "$(/opt/homebrew/bin/brew shellenv)"
-  brew install rclone
-  rclone version
-  ```
+- Homebrew и отдельный `rclone` для сборки/установки **не нужны**: сборочный
+  скрипт сам скачивает закреплённый `rclone` для macOS arm64, проверяет
+  SHA-256 и вкладывает его в DMG.
 - Для подписи/нотаризации (необязательно): Apple Developer ID.
 
 ---
@@ -113,10 +110,15 @@ bash rust/packaging/build-mac.sh
 Результат:
 
 ```text
-packaging/rust/build-mac-rust/payload/                    # Rust-бинари, templates/, иконки, VERSION
+packaging/rust/build-mac-rust/payload/                    # Rust-бинари, rclone, templates/, иконки, VERSION
 packaging/rust/build-mac-rust/Запустить установку.command
 packaging/rust/yandex-rclone-rust-<версия>.dmg               # если доступен hdiutil
 ```
+
+`rclone` для macOS arm64 скачивается при сборке (или берётся из кэша
+`$CARGO_TARGET_DIR/rclone-cache`) и кладётся в `payload/rclone`. Версия и
+SHA-256 закреплены в `rust/packaging/build-mac.sh`; без сети при первой
+сборке понадобится только этот шаг. Готовый DMG от сети не зависит.
 
 Скрипт собирает только на macOS. Для проверки раскладки на другой ОС:
 
@@ -144,7 +146,7 @@ xattr -dr com.apple.quarantine "packaging/rust/build-mac-rust/Запустить
 
 ```text
 ~/Library/Application Support/yandex-rclone/
-├── bin/                     # sync, control, link, setup-*, rclone (если в payload)
+├── bin/                     # sync, control, link, setup-*, rclone
 ├── config.json
 ├── installed.json
 ├── version
@@ -158,6 +160,8 @@ xattr -dr com.apple.quarantine "packaging/rust/build-mac-rust/Запустить
     ├── first-run/
     ├── flags/
     └── logs/sync.log
+
+~/Applications/yandex-rclone.app          # запуск панели управления из Applications/Launchpad
 
 ~/Library/LaunchAgents/com.yandex.rclone.plist
 ```
@@ -182,7 +186,8 @@ CLI-этапы (как в Linux-версии):
 - `check` — rclone, launchd, сеть, доступ, установленная версия;
 - `folders` — список папок облака (`rclone lsf`);
 - `install` — файлы в `.../yandex-rclone/bin`, `config.json`,
-  `installed.json`, LaunchAgent, `launchctl load -w`;
+  `installed.json`, LaunchAgent, `~/Applications/yandex-rclone.app`
+  (открывает панель управления из Applications/Launchpad), `launchctl load -w`;
 - `uninstall` — `launchctl unload -w`, удаление файлов; `--keep-data` /
   `--purge-data`.
 
@@ -264,8 +269,10 @@ rclone about yandex:
 rclone lsf yandex: --dirs-only --max-depth 1
 ```
 
-Установщик не скачивает rclone сам: положите `rclone` в `PATH` (`brew`) или
-в payload как `payload/rclone`. `check` покажет, найден ли rclone.
+Установщик не требует системного `rclone` и не скачивает его при установке:
+бинарь уже лежит в DMG как `payload/rclone`, мастер использует его до установки,
+а движок копирует в `.../yandex-rclone/bin/rclone`. `check` покажет найденную
+версию. Для отладки можно переопределить путь переменной `RCLONE`.
 
 ---
 
@@ -328,8 +335,8 @@ xcrun stapler staple "packaging/rust/yandex-rclone-rust-<версия>.dmg"
 - **Finder Quick Action** ставится как Automator workflow
   `~/Library/Services/Яндекс.Диск — ссылка.workflow`, вызывает
   `yandex-rclone-menu --copy`; управление — `control link-menu on|off`.
-- **rclone не скачивается** движком; нужен `brew install rclone` или
-  `payload/rclone`.
+- **rclone** вкладывается в DMG сборочным скриптом; отдельный `brew install
+  rclone` для установки не нужен.
 - **KDE-плазмоид** не устанавливается (он только для Linux).
 - **GUI-шрифты**: добавлены пути Arial/Arial Unicode; если кириллица всё
   равно квадратами, положите TTF (DejaVu/Noto) в `/Library/Fonts` или
@@ -343,7 +350,7 @@ xcrun stapler staple "packaging/rust/yandex-rclone-rust-<версия>.dmg"
 | Симптом | Решение |
 |---|---|
 | `cargo check --target aarch64-apple-darwin` не находит target | `rustup target add aarch64-apple-darwin` |
-| rclone не найден | `brew install rclone`; проверьте `which rclone` |
+| rclone не найден | проверьте `payload/rclone` в DMG и `.../yandex-rclone/bin/rclone`; при необходимости задайте `RCLONE=/path/to/rclone` |
 | `launchctl` не запускает службу | `launchctl unload -w ~/Library/LaunchAgents/com.yandex.rclone.plist`, затем `load -w`; смотрите `state/logs/sync.log` |
 | Служба не активировалась при temp-prefix | это ожидаемо: `enable_services` работает только для `$HOME` |
 | Нет иконки в menu bar | проверьте `com.yandex.rclone.tray.plist`, `state/logs/tray.log` и наличие `share/icons/*.png` |
@@ -360,13 +367,14 @@ xcrun stapler staple "packaging/rust/yandex-rclone-rust-<версия>.dmg"
 ## 12. Чек-лист
 
 - [ ] `uname -m` = `arm64`, `rustc -vV | grep host` = `aarch64-apple-darwin`.
-- [ ] `xcode-select --install`, `eval "$(/opt/homebrew/bin/brew shellenv)"`, `brew install rclone`.
+- [ ] `xcode-select --install`; отдельный Homebrew/rclone не требуется.
 - [ ] `cargo check` и `cargo check --target aarch64-apple-darwin` без ошибок.
 - [ ] `cargo test` проходит.
 - [ ] `lipo -archs` у собранных бинарей и payload — `arm64`.
 - [ ] `bash scripts/build-mac.sh --rust` создаёт payload и `.command`/DMG.
 - [ ] `--stage check --json` находит rclone и launchd.
 - [ ] Установка в temp-prefix создаёт `bin`, `config.json`, `installed.json`.
+- [ ] В `~/Applications` создаётся `yandex-rclone.app`, запускающий панель управления.
 - [ ] Боевая установка создаёт LaunchAgent и запускает службу.
 - [ ] `launchctl print gui/$UID/com.yandex.rclone` показывает job.
 - [ ] `control status --brief` отдаёт валидный JSON.

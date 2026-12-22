@@ -73,16 +73,21 @@ powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1
 Rust-бинари собраны со статическим CRT, поэтому VC++ Redistributable на целевой
 машине не нужен — достаточно Windows 10/11.
 
-### macOS
+### macOS (Apple Silicon)
+
+Готовый DMG — в [GitHub Releases](https://github.com/wellpopoff/yandex-rclone/releases):
+`yandex-rclone-rust-2.1.4.dmg`. Внутри уже есть `rclone v1.76.1` для arm64 и
+установщик; Homebrew и системный `rclone` не нужны. После установки приложение
+доступно в `~/Applications/yandex-rclone.app` (Applications/Launchpad).
+
+Сборка из исходников:
 
 ```sh
-bash scripts/build-mac.sh
-# Rust-вариант:
 bash scripts/build-mac.sh --rust
 ```
 
-Подробнее — [`docs/MAC-BUILD.md`](docs/MAC-BUILD.md) и
-[`docs/RUST-MACOS-BUILD.md`](docs/RUST-MACOS-BUILD.md).
+Подробнее — [`docs/RUST-MACOS-BUILD.md`](docs/RUST-MACOS-BUILD.md).
+Python/Qt-вариант для macOS — [`docs/MAC-BUILD.md`](docs/MAC-BUILD.md).
 
 ### Только Rust
 
@@ -117,6 +122,8 @@ CI делает то же самое на Ubuntu, Windows и macOS (`.github/wor
 - Python/Qt-версия: Linux и Windows собраны и проверены; macOS — по инструкции.
 - Rust-порт: все основные компоненты на Linux, Windows и macOS, включая
   установщик, `control`, `link`, `setup`, трей и Finder Quick Action.
+- macOS (Rust): собран самодостаточный DMG для Apple Silicon — с `rclone`,
+  установщиком и приложением `yandex-rclone.app` в `~/Applications`.
 - Релизные бинарники в git не хранятся: `packaging/` исключён, для публикации
   используйте GitHub Releases.
 

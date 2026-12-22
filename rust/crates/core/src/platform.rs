@@ -3,6 +3,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+#[cfg(not(windows))]
+use std::time::{Duration, Instant};
 
 use crate::paths;
 
@@ -398,6 +400,12 @@ pub fn rclone_path() -> String {
     if let Ok(current) = std::env::current_exe() {
         if let Some(dir) = current.parent() {
             candidates.push(dir.join(name));
+            // macOS-мастер запускается из payload/bin, а вложенный rclone
+            // лежит в payload/rclone — на уровень выше. Для установленных
+            // бинарей сначала сработает кандидат из bin.
+            if let Some(parent) = dir.parent() {
+                candidates.push(parent.join(name));
+            }
         }
     }
     candidates.push(paths::bin_dir().join(name));
@@ -411,7 +419,8 @@ pub fn rclone_path() -> String {
     name.to_string()
 }
 
-/// Завершает процесс по pid (TERM на Unix, taskkill на Windows).
+/// Завершает процесс по pid: на Unix сначала SIGTERM, затем через grace-период
+/// SIGKILL, если процесс не завершился; на Windows — taskkill /F.
 pub fn terminate(pid: u32) {
     #[cfg(windows)]
     {
@@ -422,10 +431,37 @@ pub fn terminate(pid: u32) {
     }
     #[cfg(not(windows))]
     {
-        let _ = Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .status();
+        let pid_text = pid.to_string();
+        let _ = Command::new("kill").args(["-TERM", &pid_text]).status();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if !process_running(pid) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = Command::new("kill").args(["-KILL", &pid_text]).status();
     }
+}
+
+/// Есть ли живой процесс с таким pid. Зомби считаем завершившимся: его
+/// родитель ещё не сделал wait, но файлы и каналы уже закрыты.
+#[cfg(not(windows))]
+fn process_running(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| {
+            let state = String::from_utf8_lossy(&output.stdout);
+            let state = state.trim();
+            !state.is_empty() && !state.starts_with('Z')
+        })
+        .unwrap_or(false)
 }
 
 /// Запускает процесс отдельно от текущего (без окна на Windows).
@@ -969,12 +1005,15 @@ mod windows {
                 return pid;
             }
         }
-        // Демон, запущенный из автозапуска, pid-файл не пишет — берём из status.json.
+        // Демон, запущенный из автозапуска, pid-файл не пишет — берём из status.json,
+        // но только если процесс с этим PID действительно жив: иначе stop/restart
+        // может завершить чужой процесс, которому достался старый PID.
         fs::read_to_string(paths::status_path())
             .ok()
             .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
             .and_then(|value| value.get("pid").and_then(serde_json::Value::as_u64))
             .map(|pid| pid as u32)
+            .filter(|pid| process_alive(*pid))
             .unwrap_or(0)
     }
 
@@ -1314,5 +1353,36 @@ mod windows {
         } else {
             Some(path)
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminate_escalates_and_stops_process() {
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id();
+        terminate(pid);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if child.try_wait().unwrap().is_some() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("процесс не завершился после terminate");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!process_running(pid));
+    }
+
+    #[test]
+    fn missing_pid_is_not_running() {
+        assert!(!process_running(0));
+        assert!(!process_running(4_000_000));
     }
 }

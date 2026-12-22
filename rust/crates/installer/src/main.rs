@@ -141,7 +141,7 @@ fn run(args: &Args) -> Result<()> {
         PathBuf::from(&args.payload)
     };
     let version = fs::read_to_string(workdir.join("VERSION"))
-        .unwrap_or_else(|_| "2.1.3".into())
+        .unwrap_or_else(|_| "2.1.4".into())
         .trim()
         .to_string();
     if args.version {
@@ -732,6 +732,8 @@ struct Paths {
     backup: PathBuf,
     installed: PathBuf,
     version_file: PathBuf,
+    /// macOS: ~/Applications/yandex-rclone.app (в тестовом prefix — <prefix>/Applications/...).
+    mac_app: PathBuf,
 }
 
 impl Paths {
@@ -757,6 +759,7 @@ impl Paths {
                 backup: state.join("backup"),
                 installed: share.join("installed.json"),
                 version_file: share.join("version"),
+                mac_app: root.join("unused-app"),
             };
         }
         if cfg!(target_os = "macos") {
@@ -781,6 +784,7 @@ impl Paths {
                 backup: base.join("backup"),
                 installed: base.join("installed.json"),
                 version_file: base.join("version"),
+                mac_app: root.join("Applications").join("yandex-rclone.app"),
             };
         }
         let local = root.join(".local");
@@ -799,6 +803,7 @@ impl Paths {
             backup: local.join("share/yandex-rclone/backup"),
             installed: local.join("share/yandex-rclone/installed.json"),
             version_file: local.join("share/yandex-rclone/version"),
+            mac_app: root.join("unused-app"),
         }
     }
 }
@@ -989,6 +994,8 @@ fn stage_install(
     }
 
     write_unit(args, workdir, &p)?;
+    #[cfg(target_os = "macos")]
+    write_macos_app(&p, version)?;
     write_servicemenu(args, workdir, &p)?;
     write_desktop(args, workdir, &p, version)?;
     if preserve {
@@ -1228,6 +1235,79 @@ fn default_excludes() -> Vec<String> {
     .collect()
 }
 
+fn sh_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Создаёт ~/Applications/yandex-rclone.app: иконку в Applications/Launchpad,
+/// которая открывает панель управления (а не мастер первой установки).
+#[cfg(target_os = "macos")]
+fn write_macos_app(p: &Paths, version: &str) -> Result<()> {
+    let app = &p.mac_app;
+    // Совместимость с прежним именем из ранних сборок.
+    let legacy = p.prefix.join("Applications").join("Яндекс.Диск.app");
+    if legacy.exists() && legacy != *app {
+        let _ = fs::remove_dir_all(&legacy);
+    }
+    if app.exists() {
+        let _ = fs::remove_dir_all(app);
+    }
+    let contents = app.join("Contents");
+    let macos = contents.join("MacOS");
+    let resources = contents.join("Resources");
+    fs::create_dir_all(&macos)?;
+    fs::create_dir_all(&resources)?;
+
+    let tray_plist = paths::launch_agent_tray_path();
+    let launcher = format!(
+        "#!/bin/sh\nBIN={}\n\
+launchctl bootstrap \"gui/$(id -u)\" {} >/dev/null 2>&1 || true\n\
+launchctl bootstrap \"gui/$(id -u)\" {} >/dev/null 2>&1 || true\n\
+launchctl kickstart \"gui/$(id -u)/com.yandex.rclone\" >/dev/null 2>&1 || true\n\
+launchctl kickstart \"gui/$(id -u)/com.yandex.rclone.tray\" >/dev/null 2>&1 || true\n\
+exec \"$BIN/yandex-rclone-installer-gui\" --panel \"$@\"\n",
+        sh_quote(&p.bin.to_string_lossy()),
+        sh_quote(&p.unit.to_string_lossy()),
+        sh_quote(&tray_plist.to_string_lossy())
+    );
+    let launcher_path = macos.join("launcher");
+    fs::write(&launcher_path, launcher)?;
+    set_mode(&launcher_path, 0o755);
+
+    let icon_src = p.icons.join("AppIcon.icns");
+    let has_icon = icon_src.exists();
+    if has_icon {
+        let _ = fs::copy(&icon_src, resources.join("AppIcon.icns"));
+    }
+    let icon_key = if has_icon {
+        "    <key>CFBundleIconFile</key>\n    <string>AppIcon</string>\n"
+    } else {
+        ""
+    };
+    let plist = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+<plist version=\"1.0\">\n<dict>\n\
+    <key>CFBundleExecutable</key>\n    <string>launcher</string>\n\
+    <key>CFBundleIdentifier</key>\n    <string>com.yandex.rclone.panel</string>\n\
+    <key>CFBundleName</key>\n    <string>yandex-rclone</string>\n\
+    <key>CFBundleDisplayName</key>\n    <string>yandex-rclone</string>\n\
+    <key>CFBundlePackageType</key>\n    <string>APPL</string>\n\
+    <key>CFBundleInfoDictionaryVersion</key>\n    <string>6.0</string>\n\
+    <key>CFBundleShortVersionString</key>\n    <string>{version}</string>\n\
+    <key>CFBundleVersion</key>\n    <string>{version}</string>\n\
+{icon_key}\
+    <key>LSMinimumSystemVersion</key>\n    <string>13.0</string>\n\
+    <key>LSApplicationCategoryType</key>\n    <string>public.app-category.utilities</string>\n\
+    <key>NSHighResolutionCapable</key>\n    <true/>\n\
+</dict>\n</plist>\n"
+    );
+    let plist_path = contents.join("Info.plist");
+    fs::write(&plist_path, plist)?;
+    set_mode(&plist_path, 0o644);
+    Ok(())
+}
+
 fn write_unit(_args: &Args, workdir: &Path, p: &Paths) -> Result<()> {
     if cfg!(windows) {
         return Ok(());
@@ -1286,7 +1366,7 @@ fn write_unit(_args: &Args, workdir: &Path, p: &Paths) -> Result<()> {
     <key>Label</key><string>com.yandex.rclone.tray</string>\n\
     <key>ProgramArguments</key><array><string>{}</string></array>\n\
     <key>RunAtLoad</key><true/>\n\
-    <key>KeepAlive</key><true/>\n\
+    <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n\
     <key>ProcessType</key><string>Interactive</string>\n\
     <key>StandardOutPath</key><string>{}</string>\n\
     <key>StandardErrorPath</key><string>{}</string>\n\
@@ -1621,7 +1701,7 @@ fn stage_uninstall(args: &Args, prefix: &str) -> Result<()> {
         if args.json {
             emit("done", json!({"ok": true}));
         } else {
-            println!("Программа удалена (rclone не удалялся).");
+            println!("Программа удалена.");
         }
         return Ok(());
     }
@@ -1652,11 +1732,14 @@ fn stage_uninstall(args: &Args, prefix: &str) -> Result<()> {
             "yandex-rclone-installer",
             "yandex-rclone-installer-gui",
             "yandex-rclone-tray-macos",
+            "rclone",
         ] {
             let _ = fs::remove_file(p.bin.join(name));
         }
         let _ = fs::remove_file(&p.installed);
         let _ = fs::remove_file(&p.version_file);
+        let _ = fs::remove_dir_all(&p.mac_app);
+        let _ = fs::remove_dir_all(p.prefix.join("Applications").join("Яндекс.Диск.app"));
         let _ = fs::remove_dir_all(&p.icons);
         let _ = fs::remove_dir_all(&p.plasmoid);
         let _ = fs::remove_dir_all(p.share.join("ui"));
@@ -1687,7 +1770,7 @@ fn stage_uninstall(args: &Args, prefix: &str) -> Result<()> {
         if args.json {
             emit("done", json!({"ok": true}));
         } else {
-            println!("Программа удалена (rclone не удалялся).");
+            println!("Программа удалена.");
         }
         return Ok(());
     }

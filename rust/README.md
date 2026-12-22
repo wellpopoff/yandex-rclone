@@ -50,6 +50,16 @@ powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1
 # результат: installer\dist\YandexDiskRclone-Setup-<версия>.exe + SHA256SUMS
 ```
 
+macOS (Rust, Apple Silicon):
+
+```sh
+bash scripts/build-mac.sh --rust
+# результат: packaging/rust/yandex-rclone-rust-<версия>.dmg
+```
+
+Сборка macOS сама скачивает закреплённый `rclone` для arm64, проверяет SHA-256
+и вкладывает его в DMG; установщику не нужны Homebrew и системный `rclone`.
+
 Бинарь: `target/release/yandex-rclone-sync` (или `$CARGO_TARGET_DIR/release/...`).
 
 Рекомендуется собирать **вне** синхронизируемой папки: `scripts/build-rust.sh`

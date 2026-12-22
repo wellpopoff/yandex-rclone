@@ -402,10 +402,24 @@ fn write_json(path: &Path, value: &Value) -> Result<()> {
 // ---------- folders ----------
 
 fn cmd_set_folder(name: &str, mode: &str) -> Result<Value> {
+    let name = name.trim().trim_matches('/');
     if name.is_empty() {
         return Ok(json!({"ok": false, "error": "не указано имя папки"}));
     }
+    if !is_plain_relative_path(name) {
+        return Ok(json!({"ok": false, "error": "недопустимый путь папки"}));
+    }
     let cfg = Config::load(&paths::config_path());
+    // Проверяем путь до изменения конфига: off-delete не должен удалять
+    // что-либо за пределами localRoot из-за абсолютного имени или symlink.
+    let delete_target = if mode == "off-delete" {
+        match local_folder_path(&cfg, name) {
+            Some(target) => Some(target),
+            None => return Ok(json!({"ok": false, "error": "недопустимый путь папки"})),
+        }
+    } else {
+        None
+    };
     let mut raw = read_raw_config();
     let mut folders = raw_folders(&raw);
     folders.retain(|folder| folder != name);
@@ -417,11 +431,9 @@ fn cmd_set_folder(name: &str, mode: &str) -> Result<Value> {
     write_json(&paths::config_path(), &Value::Object(raw))?;
 
     let mut deleted = false;
-    if mode == "off-delete" {
-        if let Some(target) = local_folder_path(&cfg, name) {
-            if target.is_dir() && fs::remove_dir_all(&target).is_ok() {
-                deleted = true;
-            }
+    if let Some(target) = delete_target {
+        if target.is_dir() && fs::remove_dir_all(&target).is_ok() {
+            deleted = true;
         }
     }
     if mode != "on" {
@@ -458,21 +470,32 @@ fn cmd_folder_local_state(name: &str) -> Result<Value> {
     }))
 }
 
+fn is_plain_relative_path(value: &str) -> bool {
+    let path = Path::new(value);
+    !path.as_os_str().is_empty()
+        && path
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+}
+
 fn local_folder_path(cfg: &Config, name: &str) -> Option<PathBuf> {
     let root = cfg.local_root_path();
     let name = name.trim_matches('/');
-    if name.is_empty() {
+    if name.is_empty() || !is_plain_relative_path(name) {
         return None;
     }
     let target = root.join(name);
     if target == root {
         return None;
     }
-    if target
-        .components()
-        .any(|component| component == std::path::Component::ParentDir)
-    {
-        return None;
+    // Если папка уже существует, symlink в её пути не должен выводить
+    // удаление/открытие за пределы localRoot.
+    if target.exists() {
+        let root_canon = root.canonicalize().ok()?;
+        let target_canon = target.canonicalize().ok()?;
+        if !target_canon.starts_with(&root_canon) {
+            return None;
+        }
     }
     Some(target)
 }
@@ -628,16 +651,19 @@ fn conflict_target(cfg: &Config, folder: &str, relative: &str) -> Option<(PathBu
     if !cfg.folders.iter().any(|item| item == folder) {
         return None;
     }
-    let rel = Path::new(relative);
-    if rel.is_absolute()
-        || rel
-            .components()
-            .any(|part| matches!(part, Component::ParentDir))
-    {
+    if !is_plain_relative_path(relative) {
         return None;
     }
-    let base = cfg.local_root_path().join(folder).join(rel);
+    let base = cfg.local_root_path().join(folder).join(relative);
     let parent = base.parent()?.to_path_buf();
+    if parent.exists() {
+        let folder_root = cfg.local_root_path().join(folder);
+        let root_canon = folder_root.canonicalize().ok()?;
+        let parent_canon = parent.canonicalize().ok()?;
+        if !parent_canon.starts_with(&root_canon) {
+            return None;
+        }
+    }
     Some((base, parent))
 }
 
@@ -797,7 +823,15 @@ fn cmd_clear_conflicts() -> Result<Value> {
 }
 
 fn cmd_retry_skipped() -> Result<Value> {
-    write_json(&paths::skip_path(), &json!({}))?;
+    // Демон держит skip.json и может перезаписать его своим сохранением,
+    // поэтому просим его сбросить список флагом. Если демон не запущен,
+    // чистим файл сразу.
+    let flag = paths::flags_dir().join("retry-skipped");
+    fs::create_dir_all(paths::flags_dir())?;
+    fs::write(&flag, "1")?;
+    if !service_active() {
+        let _ = fs::remove_file(paths::skip_path());
+    }
     wake_daemon();
     platform::notify(
         "Яндекс.Диск",
@@ -822,14 +856,18 @@ fn cmd_open_web() -> Result<Value> {
 }
 
 fn cmd_settings() -> Result<Value> {
-    // На Windows конфигуратор установлен как YandexDiskConfigurator.exe и
-    // открывает панель управления (аналог настроек плазмоида).
-    if cfg!(windows) {
-        let exe = platform::app_path("YandexDiskConfigurator");
-        let exe = if exe.exists() {
-            exe
+    // На Windows конфигуратор установлен как YandexDiskConfigurator.exe,
+    // на macOS — yandex-rclone-installer-gui; оба открывают панель управления.
+    if cfg!(windows) || cfg!(target_os = "macos") {
+        let exe = if cfg!(windows) {
+            let exe = platform::app_path("YandexDiskConfigurator");
+            if exe.exists() {
+                exe
+            } else {
+                paths::install_dir().join("YandexDiskConfigurator.exe")
+            }
         } else {
-            paths::install_dir().join("YandexDiskConfigurator.exe")
+            platform::app_path("yandex-rclone-installer-gui")
         };
         if exe.exists() {
             let ok = platform::spawn_detached(&exe, &["--panel", "--tab", "settings"]);
@@ -1150,4 +1188,71 @@ fn slugify(name: &str) -> String {
         .map(|byte| format!("{byte:02x}"))
         .collect();
     format!("{slug}-{}", &digest[..8])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_root(name: &str) -> PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "yandex-rclone-control-{name}-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn test_config(root: &Path) -> Config {
+        Config {
+            local_root: root.to_string_lossy().into_owned(),
+            folders: vec!["Docs".to_string()],
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn folder_path_rejects_escape_components() {
+        let root = temp_root("paths");
+        let cfg = test_config(&root);
+        assert_eq!(local_folder_path(&cfg, "Docs"), Some(root.join("Docs")));
+        assert_eq!(
+            local_folder_path(&cfg, "Docs/sub"),
+            Some(root.join("Docs").join("sub"))
+        );
+        assert!(local_folder_path(&cfg, "../escape").is_none());
+        assert!(local_folder_path(&cfg, "Docs/../../escape").is_none());
+        assert!(local_folder_path(&cfg, "./Docs").is_none());
+        assert!(local_folder_path(&cfg, "").is_none());
+        assert!(conflict_target(&cfg, "Docs", "../secret").is_none());
+        assert!(conflict_target(&cfg, "Docs", "a/b.txt").is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folder_path_rejects_symlink_escape() {
+        let root = temp_root("root");
+        let outside = temp_root("outside");
+        std::fs::create_dir_all(outside.join("secret")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+        let cfg = test_config(&root);
+        assert!(local_folder_path(&cfg, "link/secret").is_none());
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn folder_path_rejects_windows_prefix() {
+        let root = temp_root("winpaths");
+        let cfg = test_config(&root);
+        assert!(local_folder_path(&cfg, r"C:\Windows").is_none());
+        assert!(local_folder_path(&cfg, r"\Windows").is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
